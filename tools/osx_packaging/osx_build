@@ -92,7 +92,7 @@ while [ $# -gt 0 ] ; do
 	# specific build flags
 	#
 
-	--noharvid) shift ;;
+	--noharvid) WITH_HARVID= ; WITH_XJADEO= ; shift ;;
 	--nostrip) STRIP= ; shift ;;
 	--clean) CLEANBUILD=1 ; shift ;;
 	--sysdeps) PRINT_SYSDEPS=1; shift ;;
@@ -534,13 +534,16 @@ while [ true ] ; do
 			fi
 		fi
 
-		deps=`otool -L $file | awk '{print $1}' | egrep "($GTKSTACK_ROOT|/opt/|/local/|libs/$STDCPP)" | grep -v 'libjack\.' | grep -v "$(basename $file)"`
+		deps=`otool -L $file | awk '{print $1}' | egrep "($GTKSTACK_ROOT|/opt/|/local/|@rpath/|libs/$STDCPP)" | grep -v 'libjack\.' | grep -v "$(basename $file)"`
 		# echo -n "."
 		for dep in $deps ; do
 			base=`basename $dep`
 			if ! test -f $Frameworks/$base; then
 				if echo $dep | grep -sq '^libs' ; then
 					cp $BUILD_ROOT/$dep $Frameworks
+				elif echo $dep | grep -sq '^@rpath/' ; then
+					# e.g. Homebrew brotli links @rpath/libbrotlicommon
+					cp $GTKSTACK_ROOT/lib/$base $Frameworks || { echo "cannot resolve $dep (from $file)"; exit 1; }
 				else
 					cp $dep $Frameworks
 				fi
@@ -622,7 +625,7 @@ for exe in $executables; do
 	echo "Processing Executable: $exe"
 	EXE=$APPROOT/MacOS/$exe
 	changes=""
-	for lib in `otool -L $EXE | egrep "($GTKSTACK_ROOT|/opt/|/local/|libs/$STDCPP)" | awk '{print $1}' | grep -v 'libjack\.'` ; do
+	for lib in `otool -L $EXE | egrep "($GTKSTACK_ROOT|/opt/|/local/|@rpath/|libs/$STDCPP)" | awk '{print $1}' | grep -v 'libjack\.'` ; do
 		base=`basename $lib`
 		changes="$changes -change $lib @executable_path/../lib/$base"
 	done
@@ -654,7 +657,7 @@ for libdir in $Frameworks $Surfaces $Panners $Backends $Frameworks/LV2/* $GTK_EN
 		# change all the dependencies
 
 		changes=""
-		for lib in `otool -L $dylib | egrep "($GTKSTACK_ROOT|/opt/|/local/|libs/$STDCPP)" | awk '{print $1}' | grep -v 'libjack\.'` ; do
+		for lib in `otool -L $dylib | egrep "($GTKSTACK_ROOT|/opt/|/local/|@rpath/|libs/$STDCPP)" | awk '{print $1}' | grep -v 'libjack\.'` ; do
 			base=`basename $lib`
 			if test -f $Frameworks/$base ; then
 				changes="$changes -change $lib @executable_path/../lib/$base"
@@ -1014,6 +1017,16 @@ if test -n "${APPLE_DEVELOPER_ID_FOR_APPLICATION}"; then
 
 		rm $ZIP_PATH
 	fi
+else
+	# No Developer ID: ad-hoc sign. arm64 refuses to load unsigned code, and
+	# strip/install_name_tool above invalidated the linker's ad-hoc signatures.
+	echo "ad-hoc signing (no APPLE_DEVELOPER_ID_FOR_APPLICATION)"
+	find ${PRODUCT_PKG_DIR}/${APPROOT}/lib -type f -print0 \
+		| xargs -0 file | grep Mach-O | grep -v '(for architecture' | cut -d: -f1 \
+		| while read -r f; do codesign --force --sign - "$f" || exit 1; done || exit 1
+	# everything in MacOS/ (incl. the session-util shell wrappers) must be signed
+	find ${PRODUCT_PKG_DIR}/${APPROOT}/MacOS -type f -exec codesign --force --sign - {} \; || exit 1
+	codesign --force --sign - ${PRODUCT_PKG_DIR}/${APPDIR} || exit 1
 fi
 
 if test -n "${APPLE_DEVELOPER_ID_FOR_APPLICATION}" -a -n "$WITH_XJADEO"; then
@@ -1159,8 +1172,12 @@ set -e
 echo "compressing Image ..."
 
 # Umount the image ('eject' above may already have done that)
-hdiutil detach "${DiskDevice}" || true
-hdiutil eject "${DiskDevice}" || true
+# Finder/Spotlight may still hold the volume for a few seconds after the
+# AppleScript above ("Resource busy"); retry instead of failing the convert.
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	hdiutil info | grep -q "^${DiskDevice}" || break
+	hdiutil detach "${DiskDevice}" 2>/dev/null || { [ $i -ge 5 ] && hdiutil detach -force "${DiskDevice}" 2>/dev/null; } || sleep 2
+done
 # Create a read-only version, use zlib compression
 hdiutil convert -format UDZO "${TMPDMG}" -imagekey zlib-level=9 -o "${UC_DMG}"
 
