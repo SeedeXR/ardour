@@ -23,6 +23,9 @@ jobs:
         with:
           fetch-depth: 0 # wscript derives the version from `git describe`
 
+      - name: Fetch upstream version tags # forks don't carry Ardour's tags
+        run: git describe HEAD >/dev/null 2>&1 || git fetch --no-tags https://github.com/Ardour/ardour.git 'refs/tags/*:refs/tags/*'
+
       - name: Dependencies
         run: tools/macos/ci.sh deps
 
