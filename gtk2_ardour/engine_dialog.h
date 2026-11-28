@@ -360,6 +360,9 @@ private:
 	void use_latency_button_clicked ();
 	void manage_control_app_sensitivity ();
 	int  push_state_to_backend (bool start);
+	int  push_error (std::string const&); // logs, remembers for start_engine(), returns 1
+	std::string sample_rate_error () const;
+	std::string _push_error;
 	void post_push ();
 	void update_sensitivity ();
 	bool start_engine ();

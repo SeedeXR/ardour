@@ -511,8 +511,11 @@ EngineControl::start_engine ()
 		msg.run ();
 	} else if (rv > 0) {
 		/* error from push_state_to_backend() */
-		// TODO: get error message from push_state_to_backend
-		ArdourMessageDialog msg (*this, _("Could not configure Audio/MIDI engine with given settings."));
+		std::string m = _("Could not configure Audio/MIDI engine with given settings.");
+		if (!_push_error.empty ()) {
+			m += "\n\n" + _push_error;
+		}
+		ArdourMessageDialog msg (*this, m);
 		msg.run ();
 	}
 	return rv == 0;
@@ -726,7 +729,11 @@ EngineControl::enable_latency_tab ()
 	ARDOUR::AudioEngine::instance ()->get_physical_inputs (type, inputs);
 
 	if (!ARDOUR::AudioEngine::instance ()->running ()) {
-		ArdourMessageDialog msg (_("Failed to start or connect to audio-engine.\n\nLatency calibration requires a working audio interface."));
+		std::string m = _("Failed to start or connect to audio-engine.\n\nLatency calibration requires a working audio interface.");
+		if (!_push_error.empty ()) {
+			m += "\n\n" + _push_error;
+		}
+		ArdourMessageDialog msg (m);
 		notebook.set_current_page (0);
 		msg.run ();
 		return;
@@ -2312,8 +2319,39 @@ EngineControl::set_current_state (const State& state)
 }
 
 int
+EngineControl::push_error (std::string const& msg)
+{
+	error << msg << endmsg;
+	_push_error = msg;
+	return 1;
+}
+
+std::string
+EngineControl::sample_rate_error () const
+{
+	std::shared_ptr<ARDOUR::AudioBackend> backend = ARDOUR::AudioEngine::instance ()->current_backend ();
+	std::vector<float> rates;
+	if (backend->use_separate_input_and_output_devices ()) {
+		rates = backend->available_sample_rates2 (get_input_device_name (), get_output_device_name ());
+	} else {
+		rates = backend->available_sample_rates (get_device_name ());
+	}
+	if (rates.empty ()) {
+		return string_compose (_("Cannot set sample rate to %1: the selected input and output devices have no sample rate in common.\n"
+		                         "(A Bluetooth headset microphone usually forces 16 kHz on the headset; pick a different input or output.)"),
+		                       rate_as_string (get_rate ()));
+	}
+	std::string avail;
+	for (auto r : rates) {
+		avail += (avail.empty () ? "" : ", ") + rate_as_string (r);
+	}
+	return string_compose (_("Cannot set sample rate to %1. The selected devices support: %2"), rate_as_string (get_rate ()), avail);
+}
+
+int
 EngineControl::push_state_to_backend (bool start)
 {
+	_push_error.clear ();
 	DEBUG_ECONTROL ("push_state_to_backend");
 	std::shared_ptr<ARDOUR::AudioBackend> backend = ARDOUR::AudioEngine::instance ()->current_backend ();
 	PBD::Unwinder<uint32_t>                 protect_ignore_device_changes (ignore_device_changes, ignore_device_changes + 1);
@@ -2427,11 +2465,11 @@ EngineControl::push_state_to_backend (bool start)
 		 */
 
 		if (change_rate && !backend->can_change_sample_rate_when_running ()) {
-			return 1;
+			return push_error (_("The audio system cannot change the sample rate while running."));
 		}
 
 		if (change_bufsize && !backend->can_change_buffer_size_when_running ()) {
-			return 1;
+			return push_error (_("The audio system cannot change the buffer size while running."));
 		}
 
 		if (change_rate) {
@@ -2469,51 +2507,42 @@ EngineControl::push_state_to_backend (bool start)
 	if (was_running) {
 		if (restart_required) {
 			if (ARDOUR::AudioEngine::instance ()->stop ()) {
-				return 1;
+				return push_error (_("Could not stop the audio engine to apply the new settings."));
 			}
 		}
 	}
 
 	if (change_driver && backend->set_driver (get_driver ())) {
-		error << string_compose (_("Cannot set driver to %1"), get_driver ()) << endmsg;
-		return 1;
+		return push_error (string_compose (_("Cannot set driver to %1"), get_driver ()));
 	}
 	if (backend->use_separate_input_and_output_devices ()) {
 		if (change_device && backend->set_input_device_name (get_input_device_name ())) {
-			error << string_compose (_("Cannot set input device name to %1"), get_input_device_name ()) << endmsg;
-			return 1;
+			return push_error (string_compose (_("Cannot set input device name to %1"), get_input_device_name ()));
 		}
 		if (change_device && backend->set_output_device_name (get_output_device_name ())) {
-			error << string_compose (_("Cannot set output device name to %1"), get_output_device_name ()) << endmsg;
-			return 1;
+			return push_error (string_compose (_("Cannot set output device name to %1"), get_output_device_name ()));
 		}
 	} else {
 		if (change_device && backend->set_device_name (get_device_name ())) {
-			error << string_compose (_("Cannot set device name to %1"), get_device_name ()) << endmsg;
-			return 1;
+			return push_error (string_compose (_("Cannot set device name to %1"), get_device_name ()));
 		}
 	}
 	if (change_rate && backend->set_sample_rate (get_rate ())) {
-		error << string_compose (_("Cannot set sample rate to %1"), get_rate ()) << endmsg;
-		return 1;
+		return push_error (sample_rate_error ());
 	}
 	if (change_bufsize && backend->set_buffer_size (get_buffer_size ())) {
-		error << string_compose (_("Cannot set buffer size to %1"), get_buffer_size ()) << endmsg;
-		return 1;
+		return push_error (string_compose (_("Cannot set buffer size to %1"), get_buffer_size ()));
 	}
 	if (change_nperiods && backend->set_peridod_size (get_nperiods ())) {
-		error << string_compose (_("Cannot set periods to %1"), get_nperiods ()) << endmsg;
-		return 1;
+		return push_error (string_compose (_("Cannot set periods to %1"), get_nperiods ()));
 	}
 
 	if (change_latency) {
 		if (backend->set_systemic_input_latency (get_input_latency ())) {
-			error << string_compose (_("Cannot set input latency to %1"), get_input_latency ()) << endmsg;
-			return 1;
+			return push_error (string_compose (_("Cannot set input latency to %1"), get_input_latency ()));
 		}
 		if (backend->set_systemic_output_latency (get_output_latency ())) {
-			error << string_compose (_("Cannot set output latency to %1"), get_output_latency ()) << endmsg;
-			return 1;
+			return push_error (string_compose (_("Cannot set output latency to %1"), get_output_latency ()));
 		}
 	}
 

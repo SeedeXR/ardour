@@ -249,7 +249,8 @@ CoreAudioPCM::available_sample_rates(uint32_t device_id, std::vector<float>& sam
 		return -1;
 	}
 
-	static const float ardourRates[] = { 8000.0, 22050.0, 24000.0, 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0};
+	// 16k/32k: Bluetooth headset (HFP) and many USB/wireless mics only offer these
+	static const float ardourRates[] = { 8000.0, 16000.0, 22050.0, 24000.0, 32000.0, 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0};
 
 	for(uint32_t i = 0; i < sizeof(ardourRates)/sizeof(float); ++i) {
 		for(uint32_t j = 0; j < numRates; ++j) {
@@ -480,7 +481,9 @@ CoreAudioPCM::set_device_sample_rate_id (AudioDeviceID id, float rate, bool inpu
 
 	err = SetPropertyWrapper(id, NULL, 0, input, kAudioDevicePropertyNominalSampleRate, size, &newNominalRate);
 	if (err != noErr) {
-		fprintf(stderr, "CoreAudioPCM: failed to set samplerate\n");
+		/* not fatal here: pcm_start() falls back to the device's rate if it differs */
+		fprintf(stderr, "CoreAudioPCM: failed to set %s samplerate %.0f (device runs at %.0f, OSStatus %d)\n",
+				input ? "capture" : "playback", rate, current_sample_rate_id (id, input), (int)err);
 		return 0;
 	}
 
@@ -748,7 +751,7 @@ CoreAudioPCM::pcm_start (
 
 	assert (chn_in > 0 || chn_out > 0);
 
-	ComponentResult err;
+	ComponentResult err = noErr;
 	UInt32 uint32val;
 	UInt32 size;
 	AudioDeviceID device_id;
@@ -915,7 +918,8 @@ CoreAudioPCM::pcm_start (
 	if (err != noErr) { errorMsg="kAudioUnitProperty_SetRenderCallback"; _state = -10; goto error; }
 
 	/* setup complete, now get going.. */
-	if (AudioOutputUnitStart(_auhal) == noErr) {
+	err = AudioOutputUnitStart(_auhal);
+	if (err == noErr) {
 		_input_names.clear();
 		_output_names.clear();
 		cache_port_names (device_id, true);
@@ -930,12 +934,27 @@ CoreAudioPCM::pcm_start (
 
 		return 0;
 	}
+	errorMsg = "AudioOutputUnitStart"; _state = -10;
 
 error:
 	assert (_state != 0);
-	char *rv = (char*)&err;
-	fprintf(stderr, "CoreaudioPCM Error: %c%c%c%c %s\n", rv[0], rv[1], rv[2], rv[3], errorMsg.c_str());
-	pcm_stop();
+	/* OSStatus is often a big-endian FourCC ('!dat'); else a plain number. Never print NUL bytes. */
+	{
+		const uint32_t e = (uint32_t) err;
+		char fcc[5] = { (char)(e >> 24), (char)(e >> 16), (char)(e >> 8), (char)e, 0 };
+		bool printable = true;
+		for (int i = 0; i < 4; ++i) { printable &= (fcc[i] >= 0x20 && fcc[i] < 0x7f); }
+		fprintf(stderr, "CoreaudioPCM Error: %s failed (OSStatus %d%s%s%s) in=%s out=%s rate=%u\n",
+				errorMsg.c_str(), (int)err, printable ? " '" : "", printable ? fcc : "", printable ? "'" : "",
+				_devices.count (device_id_in) ? _devices[device_id_in].c_str() : "-",
+				_devices.count (device_id_out) ? _devices[device_id_out].c_str() : "-",
+				sample_rate);
+	}
+	{
+		const int failed_state = _state;
+		pcm_stop(); // sets _state = -1; keep the real cause for CoreAudioBackend::_start()
+		_state = failed_state;
+	}
 	_enable_callback = false;
 	_active_device_id = 0;
 	pthread_mutex_unlock (&_discovery_lock);
