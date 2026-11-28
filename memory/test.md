@@ -1,0 +1,51 @@
+# Testing & Verification
+
+An implementation is **incomplete** until every applicable test passes and performance stays within thresholds. "It compiles" is not verification.
+
+## Zero-hallucination rule for tests
+- Report real command output only. A skipped or failing test is reported as such.
+- No test may assert on behaviour that was not actually observed in the code. No mocks of code paths that do not exist.
+
+## Test levels (apply all that fit)
+| Level | Tooling in this repo | When |
+|---|---|---|
+| Unit | cppunit suites in `libs/{ardour,pbd,temporal,evoral,audiographer,…}/test` (62 files in `libs/ardour/test`). `python3 ./waf configure --test … && python3 ./waf build && python3 ./waf test` | every engine/foundation change |
+| Integration | Dummy backend + `luasession` scripts: create session, add tracks, import, play, export | engine flows, I/O, plugins |
+| Regression | a repro test/script written before the fix, kept forever | every bug fix |
+| Smoke | launch packaged app, new session, 1 audio + 1 MIDI track, play 10 s, save, quit, reopen | every DMG |
+| End-to-end | record → edit → mix (plugin, automation) → export WAV; compare exported file | releases, transport/export changes |
+| Performance | DSP load, idle CPU, RSS, launch time vs baseline (below) | any hot-path or GUI change |
+
+## Current status (2026-11-25)
+| Gate | Command | Result |
+|---|---|---|
+| Unit (cppunit) | `tools/macos/ci.sh unit` | 6 suites / 165 tests OK (pbd 41, temporal 37, evoral 17, midi++2 3, audiographer 45, ardour 22). Excluded on macOS: `RWLockTest::run_thread_sequence_test` (see todo backlog). Needs `TMPDIR` without symlinks (script handles it) |
+| Smoke/integration | `tools/macos/smoke.sh [App]` | 17 checks OK: engine start, session create, track + auto-connect, arm, record 2 s (peak 0.126), playback, save, export WAV. Stable 5/5 runs |
+| Regression (CoreAudio) | headless device matrix (see instruction.md) | in/out pairs incl. BT headset @16 kHz start; failures report the real cause |
+| CI | `.github/workflows/macos.yml` | actionlint + shellcheck clean; not run on GitHub yet |
+
+## Incremental validation
+After every change: rebuild the touched libs, run their unit tests, exercise the affected UI flow in `gtk2_ardour/ardev`. Do not batch 10 changes before the first test.
+
+## Resource profiling (mandatory for perf work)
+- **CPU:** Instruments Time Profiler; `sample <pid> 5`; Ardour's own DSP load meter.
+- **GPU/Energy:** Instruments Energy Log / `sudo powermetrics --samplers cpu_power,gpu_power -i 1000`.
+- **Memory:** Instruments Allocations/Leaks; `footprint <pid>`; `vmmap --summary`.
+- **Disk:** `fs_usage -w -f filesys <pid>` during playback/record.
+- **Network:** only for surfaces (OSC/WebSockets/MCP HTTP): `nettop -p <pid>`.
+
+## Baselines & thresholds
+Record the first baseline on the reference machine (M-series, note model and macOS version) in this table, then treat >5 % regression as a failure.
+
+| Metric | Scenario | Baseline | Threshold |
+|---|---|---|---|
+| Launch to session-ready | empty session, warm cache | _to record_ | ≤ +5 % |
+| Idle CPU | empty session open, transport stopped | _to record_ | ≤ +5 % |
+| DSP load | 32 tracks × 1 stock EQ/comp, 48 kHz / 128 frames | _to record_ | ≤ +5 % |
+| RSS | empty session / 32-track session | _to record_ | ≤ +5 % |
+| xruns | 10 min playback of the 32-track session | 0 | 0 |
+
+Development-stack memory budget: keep the running app plus build tooling within the machine's comfortable working set; prefer lazy loading (plugin scan cache, on-demand waveviews), bounded caches, and avoiding duplicate dependencies.
+
+## What every test pass must also check
+API/ABI contracts of public headers; edge cases (0-length regions, sample-rate changes, session at max length); failure recovery (missing files, plugin crash in scanner); concurrency (RT vs GUI vs Butler); security assumptions of network surfaces; the user workflow the change affects.
