@@ -1,0 +1,66 @@
+name: macOS arm64
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-package:
+    runs-on: macos-15 # Apple Silicon
+    timeout-minutes: 120
+    env:
+      LOGDIR: ${{ github.workspace }}/build-logs
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # wscript derives the version from `git describe`
+
+      - name: Dependencies
+        run: tools/macos/ci.sh deps
+
+      - name: Configure
+        run: tools/macos/ci.sh configure
+
+      - name: Build
+        run: tools/macos/ci.sh build
+
+      - name: Unit tests (cppunit)
+        run: tools/macos/ci.sh unit
+
+      - name: Smoke test (engine, session, record, playback, export)
+        run: tools/macos/ci.sh smoke
+
+      - name: Package DMG
+        run: tools/macos/ci.sh package
+
+      - name: Smoke test the packaged app
+        run: |
+          set -euo pipefail
+          dmg=$(ls output/Ardour-*.dmg)
+          mnt=$(hdiutil attach -nobrowse -readonly "$dmg" | awk -F'\t' '/\/Volumes\//{print $NF}')
+          codesign --verify --deep --strict "$mnt"/Ardour9.app
+          tools/macos/smoke.sh "$mnt"/Ardour9.app
+          hdiutil detach "$mnt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ardour-macos-arm64-dmg
+          path: output/*.dmg
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: |
+            build-logs/
+            build/config.log
+          if-no-files-found: ignore
