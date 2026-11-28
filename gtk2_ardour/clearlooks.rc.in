@@ -117,7 +117,9 @@ style "default" = "medium_text"
   fg[NORMAL]          = @foreground
   fg[PRELIGHT]        = @foreground
   fg[ACTIVE]          = shade(0.9, @foreground)
-  fg[INSENSITIVE]     = shade(0.7, @background)
+  # was shade(0.7, @background): ~1.25:1 contrast (grey on grey) on dark themes.
+  # Halfway between fg and bg stays visibly dimmed but readable (~3.6:1 on dark-ardour).
+  fg[INSENSITIVE]     = mix(0.5, @foreground, @background)
   fg[SELECTED]        = @fg_selected
 
   # These base and text colors will be used by treeviews and some other widgets.
