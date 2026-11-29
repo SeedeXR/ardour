@@ -4,6 +4,63 @@ Newest session first. Timestamps `YYYY-MM-DD hh:mm:ss` (local). Each session: Do
 
 ---
 
+## Session 2026-11-29 · Export question, first commit + push to fork, CI on GitHub
+
+### Done
+- "Can't export": not a bug. User session had only the Master bus (no track → nothing recorded → no session range → "No timespan has been selected!"). Session had `realtime-export` on (slow, not broken). Told user: add a track, arm, record, then export with the Session timespan.
+- Committed the work so far as 6 commits on `master` and pushed to the user's fork **SeedeXR/ardour** (git remote `seedexr`; `origin` stays upstream Ardour). Fork `master` was at upstream `b0c22d35f3`, push was a fast-forward.
+- CI: the fork has **no tags**, so `git describe` (wscript version) fails. The workflow now fetches upstream tags when `git describe` fails.
+
+### Loop iteration (todo burn-down, 2026-11-29 02:30–03:30)
+- CI run 2 (46201138969): build + unit green, **smoke red**: Dummy backend runs ~1/6 realtime on the GitHub VM (2 s wall = 15872 samples). smoke.lua now waits on sample positions (timeouts 60/30 s) and logs `INFO dummy realtime ratio`.
+- RWLock data race fixed. First fix (mutex around the map) was flagged by /code-review: made `reader_trylock()` able to block in RT. Final: per-thread depth in `thread_local std::map<RWLock const*, unsigned>` in `rwlock.cc` (reader_* now out-of-line, nested class deleted). TSan 0 warnings, 5/5 stress runs, regression test `RWLockTest::concurrent_readers_test`.
+- CoreAudio: RT-policy / workgroup-join failures logged via fprintf(stderr) (PBD::warning is not thread-safe across the N process threads starting at once); "no IO workgroup" warned once per start; `AudioOutputUnitStart` failure → own state -13 "failed to start the audio device"; pcm_start no longer double-unlocks `_discovery_lock` on the -11 path; pcm_stop removes property listeners on failed starts too.
+- Engine dialog: sample-rate message no longer contradicts itself (rate listed but refused → "device refused it"; in/out + Bluetooth hint only for separate devices); `!_have_control` early returns log a warning, not an error.
+- osx_build: media chmod path, signing order (helpers first, failures abort), `LSMinimumSystemVersion` = newest bundled minos (27.2), locale copies only glib20 from the stack (was every Homebrew package's catalogs), @rpath deps also resolved from `$(brew --prefix)/opt/*/lib`, us2400 glob guard. ci.sh package: clear error when HEAD moved since configure.
+- CI: packaged-app step also runs GUI `--version` + smoke under `sandbox-exec` denying `/opt/homebrew`.
+- Measured (test.md): headless + GUI baselines, hotspots, VecLib vs NEON (kept VecLib), workgroup join verified at runtime.
+- Lesson: never edit `osx_build` while a packaging run executes it (bash reads scripts incrementally) — happened twice, both runs restarted.
+
+### User decisions (2026-11-29 ~03:25) and M5
+- Enable WebSockets, JACK, LRDF (done, see todo M5). No Apple Developer ID (struck). Nothing upstream (struck): fork only.
+- Device hot-plug like macOS/CapCut (done, see todo M5). Gotchas found:
+  - CoreAudio discovery ignores channel-less devices (`coreaudio_pcmio.cc:579`): a test device must wrap a real one.
+  - `AudioHardwareDestroyAggregateDevice` from a process other than the creator often does not take effect (returns noErr). Leaked 9 test aggregates on the user's Mac during GUI checks, all removed (probe shows only the MacBook mic/speakers). Create+destroy in one process (`agg hold`), retry until `DeviceIsAlive` is gone.
+  - GUI startup blocks on "Engine I/O device has changed since you last opened this session" when the session was made with another backend: make GUI test sessions with the same backend/devices.
+  - After startup, GUI log messages go to the Log window only (not stdout): the stderr trace in libardour is the scriptable signal.
+
+### Third /code-review (full diff incl. M5): 7 important + 2 nits, all fixed
+- Hot-plug diff moved from the device-list thread to the GUI thread (CoreAudio enumerate_* mutate static vectors; `_backend` swapped without lock).
+- RWLock final design: per-lock `std::map<thread::id, depth>` under `_depth_lock`; `reader_trylock` only try-locks it (RT never waits); `ReaderLock` records `_owner`, release/destructor unlock for the owner (cross-thread release no longer leaves a stale depth on the acquirer). Test `cross_thread_release_test` checks both sides; it caught `~ReaderLock` still unlocking for the current thread.
+- switch_device restores previous devices on failure; prompt re-checks after the modal, guards re-entrancy, skips when not in control (JACK).
+- pcm_start error path releases `_discovery_lock` before `pcm_stop()` (discover() only try-locks).
+- build_lrdf skip requires the patched lrdf.pc.
+
+### Fourth /code-review: 3 important + 1 pre-existing + 3 nits, all fixed
+- RWLock FINAL: per-thread `std::map<RWLock const*, std::atomic<unsigned>>` (leaked ptr, thread_local), no shared mutex; nested lock = CAS increment only while depth > 0; `ReaderLock` keeps the `std::atomic*` from acquire and releases through it from any thread. trylock fails only on writer contention. (Per-lock mutex version made RT trylock fail spuriously / unlock wait.)
+- CoreAudio device maps: own `_device_map_lock`, discover() builds locally and swaps. NOT `_discovery_lock`: pcm_start holds it while `create_aggregate_device` spins the CFRunLoop, which dispatches GUI requests (EngineControl::device_list_changed → enumerate) on the same thread → self-deadlock at GUI startup. Found only by the GUI run (sample of the stuck main thread), not by unit tests.
+- Hot-plug snapshot re-baselines silently on backend change; upstream typo `change_bufsize` → `change_rate` (not-in-control path); test aggregate is private (invisible to other apps, auto-removed if the test dies).
+- smoke: JACK backend check needs a JACK library; `SMOKE_EXPECT_JACK=0` for the no-Homebrew sandbox run, CI checks the module file is bundled.
+
+### Fifth /code-review: 2 important + 2 pre-existing + 3 nits
+- Reverted my `change_rate` "typo fix" (broke Start with externally running JACK at another rate).
+- Hot-plug prompt runs from `Glib::signal_idle` (`ARDOUR_UI::offer_audio_device`), not modal inside the request handler (its GLib source does not recurse: a modal there stalls all cross-thread GUI requests).
+- CoreAudio: `_rediscover_pending` (device change during pcm_start is rescanned after unlock); `delete []` for `_device_ids`. Remaining pre-existing: `_device_ids/_device_ins/_device_outs` arrays are reallocated by discover() without readers locking (upstream race, EngineControl hits it too) → backlog.
+- Snapshot re-baselined on every engine `Running`.
+- GUI launches stopped after the idle-prompt change: two runs ended at the Audio/MIDI Setup window / quit quietly (likely the user closing the windows I kept opening). The idle-deferred prompt variant was not observed on screen; the modal-in-handler variant was (twice).
+
+### Sixth /code-review: 1 important + 1 pre-existing + 3 nits
+- `_rediscover_pending` now consumed by discover() itself too (lost hot-plug when two scans collide).
+- Device table swap (pre-existing race) fixed, see todo.
+- Hot-plug test: callback state in a shared_ptr captured by value, explicit disconnect, Dummy backend restored.
+- RWLock nits (per-thread map growth, raw cross-thread unlock) documented as accepted trade-offs in rwlock.cc/rwlock.h.
+
+### Next
+- Push, watch CI (`gh run list -R SeedeXR/ardour`), fix anything red.
+- User-only items in todo.md (manual GUI test, DJI retest, visual contrast check, Developer ID, upstreaming approval, optional deps decision).
+
+---
+
 ## Session 2026-11-24 (2) · Audio engine won't start (DJI mic → oraimo), tests + CI
 
 **Start:** 2026-11-24 23:40:00 · user report: "can't configure midi" when starting to record; calibrate says "failed to start or connect to audio-engine"; latency-measure results grey on grey.

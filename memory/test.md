@@ -16,13 +16,14 @@ An implementation is **incomplete** until every applicable test passes and perfo
 | End-to-end | record → edit → mix (plugin, automation) → export WAV; compare exported file | releases, transport/export changes |
 | Performance | DSP load, idle CPU, RSS, launch time vs baseline (below) | any hot-path or GUI change |
 
-## Current status (2026-11-25)
+## Current status (2026-11-29)
 | Gate | Command | Result |
 |---|---|---|
-| Unit (cppunit) | `tools/macos/ci.sh unit` | 6 suites / 165 tests OK (pbd 41, temporal 37, evoral 17, midi++2 3, audiographer 45, ardour 22). Excluded on macOS: `RWLockTest::run_thread_sequence_test` (see todo backlog). Needs `TMPDIR` without symlinks (script handles it) |
+| Unit (cppunit) | `tools/macos/ci.sh unit` | 6 suites / 166 tests OK (pbd 42 incl. `concurrent_readers_test` regression, temporal 37, evoral 17, midi++2 3, audiographer 45, ardour 22). Excluded on macOS: `RWLockTest::run_thread_sequence_test` (see todo backlog). Needs `TMPDIR` without symlinks (script handles it) |
 | Smoke/integration | `tools/macos/smoke.sh [App]` | 17 checks OK: engine start, session create, track + auto-connect, arm, record 2 s (peak 0.126), playback, save, export WAV. Stable 5/5 runs |
 | Regression (CoreAudio) | headless device matrix (see instruction.md) | in/out pairs incl. BT headset @16 kHz start; failures report the real cause |
-| CI | `.github/workflows/macos.yml` | actionlint + shellcheck clean; not run on GitHub yet |
+| CI | `.github/workflows/macos.yml` | actionlint + shellcheck clean; runs on SeedeXR/ardour |
+| Performance | `SMOKE_SCRIPT=bench.lua /usr/bin/time -l tools/macos/smoke.sh [App]` | prints `BENCH <metric> <value>`; baselines below |
 
 ## Incremental validation
 After every change: rebuild the touched libs, run their unit tests, exercise the affected UI flow in `gtk2_ardour/ardev`. Do not batch 10 changes before the first test.
@@ -37,13 +38,27 @@ After every change: rebuild the touched libs, run their unit tests, exercise the
 ## Baselines & thresholds
 Record the first baseline on the reference machine (M-series, note model and macOS version) in this table, then treat >5 % regression as a failure.
 
+Reference machine: Apple M4, 16 GB, macOS 27.2.1. Build: `--optimize`, VecLib DSP. Recorded 2026-11-29 (2 runs, values agree within 1 pt).
+
 | Metric | Scenario | Baseline | Threshold |
 |---|---|---|---|
-| Launch to session-ready | empty session, warm cache | _to record_ | ≤ +5 % |
-| Idle CPU | empty session open, transport stopped | _to record_ | ≤ +5 % |
-| DSP load | 32 tracks × 1 stock EQ/comp, 48 kHz / 128 frames | _to record_ | ≤ +5 % |
-| RSS | empty session / 32-track session | _to record_ | ≤ +5 % |
-| xruns | 10 min playback of the 32-track session | 0 | 0 |
+| Engine start (headless) | Dummy, 48 kHz / 256 | 0.055 s | ≤ +5 % |
+| Session create (headless) | empty session, luasession | 1.03 s | ≤ +5 % |
+| Add 32 mono tracks | luasession | 0.05–0.08 s | ≤ +5 % |
+| Process CPU, playback | 32 tracks (5 s recorded regions), 48 kHz / 256, Dummy | 24 % of one core | ≤ +5 % |
+| Process CPU, playback | same + 32 × ACE Compressor | 30 % of one core | ≤ +5 % |
+| Peak RSS (headless) | whole bench run (32 tracks + 32 plugins) | 360–405 MB | ≤ +5 % |
+| Idle CPU / RSS (GUI) | packaged app at the startup dialog | 0.1 % / 175 MB | ≤ +5 % |
+| Launch to session-ready (GUI) | empty / 32-track session, warm cache, build tree (`instant.xml` written) | 1.4–1.5 s | ≤ +5 % |
+| Idle CPU (GUI, whole process) | empty session open, transport stopped, Dummy | 4.6–5.1 % (headless engine alone 2.1 %) | ≤ +5 % |
+| Idle CPU (GUI, whole process) | 32-track session open, stopped, Dummy sine inputs | 23 % (headless engine alone 26 %: inputs are processed + metered while stopped) | ≤ +5 % |
+| RSS (GUI) | empty / 32-track session | 260–280 MB / 644 MB | ≤ +5 % |
+| xruns | 10 min playback, CoreAudio | _needs real hardware run_ (Dummy has no RT priority: ~5–11 xruns per bench run, indicative only) | 0 |
+
+Measurement notes:
+- GUI runs use an isolated profile, never the user's: `HOME=<scratch>` with a copy of `~/Library/Preferences/Ardour9/{config,ui_config,instant.xml,.a9}` (`.a9` = been-here-before marker, else the new-user wizard), engine state rewritten to `None (Dummy)`, `ARDOUR_TRY_AUTOSTART_ENGINE=1`, open the `.ardour` file (a directory must contain `<dirname>.ardour`). `top -stats idlew` is a saturating counter: not usable.
+- `AudioEngine:get_dsp_load()` is peak-hold with ~5 s decay (`libs/ardour/ardour/dsp_load_calculator.h:84-88`): a single locate/record spike dominates for 10–15 s, and on the non-RT Dummy backend it is noisy. Use process CPU (`os.clock()` delta / wall time, all threads) as the baseline; the meter values are printed for reference only.
+- DSP kernels (ns per call, 256 samples, idle M4): compute_peak default 402 / VecLib 9 / NEON 8; find_peaks 118 / 13 / 12; apply_gain 10 / 13 / 10; mix_with_gain 12 / 13 / 11. VecLib (what macOS builds dispatch, same as upstream) vs Ardour's aarch64 NEON: ≤ 4 ns per call apart, < 0.001 % of a 5.3 ms cycle. Kept VecLib (no fork divergence for a non-measurable gain).
 
 Development-stack memory budget: keep the running app plus build tooling within the machine's comfortable working set; prefer lazy loading (plugin scan cache, on-demand waveviews), bounded caches, and avoiding duplicate dependencies.
 
