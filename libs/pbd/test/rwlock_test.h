@@ -10,7 +10,9 @@ class RWLockTest : public CppUnit::TestFixture
 	CPPUNIT_TEST (single_thread_test);
 	CPPUNIT_TEST (thread_local_test);
 	CPPUNIT_TEST (run_thread_test);
-#ifndef __APPLE__
+	CPPUNIT_TEST (concurrent_readers_test);
+	CPPUNIT_TEST (cross_thread_release_test);
+#ifndef _LIBCPP_VERSION
 	/* Asserts that a *new* reader (another thread) gets the lock while a writer
 	 * waits. libc++'s std::shared_mutex (macOS) is writer-preferring, so this
 	 * fails there, and the assert fires in a worker thread -> abort() kills the
@@ -25,6 +27,8 @@ public:
 	void single_thread_test ();
 	void thread_local_test ();
 	void run_thread_test ();
+	void concurrent_readers_test ();
+	void cross_thread_release_test ();
 	void run_thread_sequence_test ();
 
 private:

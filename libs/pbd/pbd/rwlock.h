@@ -18,9 +18,8 @@
 
 #pragma once
 
-#include <map>
+#include <atomic>
 #include <shared_mutex>
-#include <thread>
 
 #include "pbd/libpbd_visibility.h"
 
@@ -42,18 +41,21 @@ public:
 	RWLock ();
 	~RWLock ();
 
-	inline void reader_lock ()
-	{
-		_rw_lock.lock_shared ();
-	}
-	inline bool reader_trylock ()
-	{
-		return _rw_lock.try_lock_shared ();
-	}
-	inline void reader_unlock ()
-	{
-		_rw_lock.unlock_shared ();
-	}
+	/* Reader locks are recursive per thread: a thread that already holds a
+	 * read-lock never blocks behind a waiting writer (libc++'s shared_mutex is
+	 * writer-preferring, a nested lock_shared() would deadlock).
+	 * The depth lives in the calling thread's own storage (rwlock.cc) as an
+	 * atomic: no lock is shared between readers, so reader_trylock() fails
+	 * only on writer contention and no reader path waits on bookkeeping.
+	 * Raw reader_lock()/reader_unlock() must pair on one thread; ReaderLock
+	 * may be released on another thread (it keeps a pointer to the depth). */
+	void reader_lock () { lock_depth (); }
+	bool reader_trylock () { return trylock_depth () != 0; }
+	void reader_unlock () { unlock_depth (depth_slot ()); }
+
+	std::atomic<unsigned int>* lock_depth ();
+	std::atomic<unsigned int>* trylock_depth (); ///< 0 if not acquired
+	void                       unlock_depth (std::atomic<unsigned int>*);
 
 	inline void writer_lock ()
 	{
@@ -69,53 +71,12 @@ public:
 	}
 
 private:
-	class shared_recursive_mutex : public std::shared_mutex
-	{
-	public:
-		void lock_shared ()
-		{
-			std::thread::id id = std::this_thread::get_id ();
-			if (_count[id] > 0) {
-				++_count[id];
-			} else {
-				std::shared_mutex::lock_shared ();
-				_count[id] = 1;
-			}
-		}
-
-		bool try_lock_shared ()
-		{
-			std::thread::id id = std::this_thread::get_id ();
-			if (_count[id] > 0) {
-				++_count[id];
-				return true;
-			} else if (std::shared_mutex::try_lock_shared ()) {
-				_count[id] = 1;
-				return true;
-			} else {
-				return false;
-			}
-		}
-
-		void unlock_shared ()
-		{
-			std::thread::id id = std::this_thread::get_id ();
-			if (_count[id] > 1) {
-				--_count[id];
-			} else {
-				_count[id] = 0;
-				std::shared_mutex::unlock_shared ();
-			}
-		}
-
-	private:
-		std::map<std::thread::id, unsigned int> _count;
-	};
-
 	RWLock (const RWLock&)            = delete;
 	RWLock& operator= (const RWLock&) = delete;
 
-	shared_recursive_mutex _rw_lock;
+	std::shared_mutex _rw_lock;
+
+	std::atomic<unsigned int>* depth_slot () const; ///< calling thread's depth for this lock
 };
 
 class LIBPBD_API RWLock::ReaderLock
@@ -126,19 +87,22 @@ public:
 
 	inline void acquire ()
 	{
-		_rwlock.reader_lock ();
+		_depth  = _rwlock.lock_depth ();
 		_locked = true;
 	}
 
 	inline bool try_acquire ()
 	{
-		_locked = _rwlock.reader_trylock ();
+		_depth  = _rwlock.trylock_depth ();
+		_locked = _depth != 0;
 		return _locked;
 	};
 
 	inline void release ()
 	{
-		_rwlock.reader_unlock ();
+		if (_locked) {
+			_rwlock.unlock_depth (_depth); // the acquiring thread's depth, from any thread
+		}
 		_locked = false;
 	}
 
@@ -148,8 +112,9 @@ public:
 	}
 
 private:
-	RWLock& _rwlock;
-	bool    _locked;
+	RWLock&                    _rwlock;
+	bool                       _locked;
+	std::atomic<unsigned int>* _depth;
 
 	ReaderLock (RWLock::ReaderLock const&)                    = delete;
 	RWLock::ReaderLock& operator= (RWLock::ReaderLock const&) = delete;

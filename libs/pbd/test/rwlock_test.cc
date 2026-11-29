@@ -1,5 +1,8 @@
 #include <glib.h>
 #include <sched.h>
+#include <memory>
+#include <thread>
+#include <vector>
 #include "rwlock_test.h"
 
 using namespace PBD;
@@ -92,6 +95,65 @@ RWLockTest::run_thread_test ()
 	CPPUNIT_ASSERT (wl.try_acquire());
 
 	CPPUNIT_ASSERT (!trl.try_acquire());
+}
+
+/* ****************************************************************************/
+
+/* Regression: the per-thread recursion map was mutated by concurrent readers
+ * without a lock -> corrupted std::map, crash or deadlock (seen with 16
+ * threads in ~1 of 5 runs; always flagged by -fsanitize=thread). */
+void
+RWLockTest::concurrent_readers_test ()
+{
+	for (int round = 0; round < 50; ++round) {
+		PBD::RWLock              lock;
+		std::atomic<bool>        go (false);
+		std::vector<std::thread> readers;
+		for (int i = 0; i < 16; ++i) {
+			readers.emplace_back ([&lock, &go] {
+				while (!go) {
+					sched_yield ();
+				}
+				for (int k = 0; k < 100; ++k) {
+					RWLock::ReaderLock outer (lock);
+					RWLock::ReaderLock inner (lock); // recursive
+				}
+			});
+		}
+		go = true;
+		for (auto& t : readers) {
+			t.join ();
+		}
+		/* every reader released its (recursive) lock */
+		RWLock::WriterLock wl (lock, RWLock::TryLock);
+		CPPUNIT_ASSERT_MESSAGE ("reader lock leaked", wl.locked ());
+	}
+}
+
+/* Regression: a ReaderLock taken on one thread and released on another
+ * (Evoral::Sequence iterators are invalidated from other threads) must
+ * (1) not leak the shared lock, or the next writer blocks forever, and
+ * (2) not leave a stale depth on the acquiring thread, or its next read-lock
+ *     silently does not lock. */
+void
+RWLockTest::cross_thread_release_test ()
+{
+	PBD::RWLock                         lock;
+	std::shared_ptr<RWLock::ReaderLock> rl (new RWLock::ReaderLock (lock)); // acquired here
+	CPPUNIT_ASSERT (!lock.writer_trylock ());
+	std::thread ([&rl] { rl.reset (); }).join (); // released on another thread
+	CPPUNIT_ASSERT_MESSAGE ("shared lock leaked", lock.writer_trylock ());
+	lock.writer_unlock ();
+
+	RWLock::ReaderLock again (lock); // this thread again: must really lock
+	bool               writer_got_it = true;
+	std::thread ([&lock, &writer_got_it] {
+		writer_got_it = lock.writer_trylock ();
+		if (writer_got_it) {
+			lock.writer_unlock ();
+		}
+	}).join ();
+	CPPUNIT_ASSERT_MESSAGE ("stale depth: read-lock was not taken", !writer_got_it);
 }
 
 /* ****************************************************************************/
