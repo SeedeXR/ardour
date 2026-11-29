@@ -3,7 +3,13 @@ name: macOS arm64
 on:
   push:
     branches: [master]
+    paths-ignore: # docs/notes only: a ~30 min macOS build would prove nothing
+      - 'memory/**'
+      - '**/*.md'
   pull_request:
+    paths-ignore:
+      - 'memory/**'
+      - '**/*.md'
   workflow_dispatch:
 
 concurrency:
