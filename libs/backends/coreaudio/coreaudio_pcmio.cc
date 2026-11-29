@@ -188,14 +188,22 @@ CoreAudioPCM::~CoreAudioPCM ()
 	if (_state == 0) {
 		pcm_stop();
 	}
-	delete _device_ids;
-	free(_device_ins);
-	free(_device_outs);
+	/* stop hot-plug notifications first, then wait out a discover() that may
+	 * be running on CoreAudio's notification thread, then free the table */
 	AudioObjectPropertyAddress prop;
 	prop.mSelector = kAudioHardwarePropertyDevices;
 	prop.mScope = kAudioObjectPropertyScopeGlobal;
 	prop.mElement = 0;
 	AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &prop, &property_callback_ptr, this);
+	pthread_mutex_lock (&_discovery_lock);
+	{
+		std::lock_guard<std::mutex> lm (_device_map_lock);
+		delete [] _device_ids; // allocated with new[]
+		free(_device_ins);
+		free(_device_outs);
+		_device_ids = 0; _device_ins = 0; _device_outs = 0; _n_devices = 0;
+	}
+	pthread_mutex_unlock (&_discovery_lock);
 	free(_input_audio_buffer_list);
 	pthread_mutex_destroy (&_discovery_lock);
 }
@@ -229,11 +237,12 @@ CoreAudioPCM::available_sample_rates(uint32_t device_id, std::vector<float>& sam
 	UInt32 size = 0;
 	sampleRates.clear();
 
-	if (device_id >= _n_devices) {
+	const AudioDeviceID dev = device_at (device_id);
+	if (dev == kAudioObjectUnknown) {
 		return -1;
 	}
 
-	err = GetPropertyInfoWrapper (_device_ids[device_id], 0, false, kAudioDevicePropertyAvailableNominalSampleRates, &size);
+	err = GetPropertyInfoWrapper (dev, 0, false, kAudioDevicePropertyAvailableNominalSampleRates, &size);
 
 	if (err != kAudioHardwareNoError) {
 		return -1;
@@ -242,7 +251,7 @@ CoreAudioPCM::available_sample_rates(uint32_t device_id, std::vector<float>& sam
 	uint32_t numRates = size / sizeof(AudioValueRange);
 	AudioValueRange* supportedRates = new AudioValueRange[numRates];
 
-	err = GetPropertyWrapper (_device_ids[device_id], 0, false, kAudioDevicePropertyAvailableNominalSampleRates, &size, supportedRates);
+	err = GetPropertyWrapper (dev, 0, false, kAudioDevicePropertyAvailableNominalSampleRates, &size, supportedRates);
 
 	if (err != kAudioHardwareNoError) {
 		delete [] supportedRates;
@@ -273,14 +282,15 @@ CoreAudioPCM::available_buffer_sizes(uint32_t device_id, std::vector<uint32_t>& 
 	UInt32 size = 0;
 	bufferSizes.clear();
 
-	if (device_id >= _n_devices) {
+	const AudioDeviceID dev = device_at (device_id);
+	if (dev == kAudioObjectUnknown) {
 		return -1;
 	}
 
 	AudioValueRange supportedRange;
 	size = sizeof (AudioValueRange);
 
-	err = GetPropertyWrapper (_device_ids[device_id], 0, 0, kAudioDevicePropertyBufferFrameSizeRange, &size, &supportedRange);
+	err = GetPropertyWrapper (dev, 0, 0, kAudioDevicePropertyBufferFrameSizeRange, &size, &supportedRange);
 	if (err != noErr) {
 		return -1;
 	}
@@ -302,19 +312,16 @@ CoreAudioPCM::available_buffer_sizes(uint32_t device_id, std::vector<uint32_t>& 
 }
 
 uint32_t
-CoreAudioPCM::available_channels(uint32_t device_id, bool input)
+CoreAudioPCM::available_channels_id (AudioDeviceID dev, bool input)
 {
 	OSStatus err;
 	UInt32 size = 0;
 	AudioBufferList *bufferList = NULL;
 	uint32_t channel_count = 0;
 
-	if (device_id >= _n_devices) {
-		return 0;
-	}
 
 	/* query number of inputs */
-	err = GetPropertyInfoWrapper (_device_ids[device_id], 0, input, kAudioDevicePropertyStreamConfiguration, &size);
+	err = GetPropertyInfoWrapper (dev, 0, input, kAudioDevicePropertyStreamConfiguration, &size);
 	if (kAudioHardwareNoError != err) {
 		fprintf(stderr, "CoreaAudioPCM: kAudioDevicePropertyStreamConfiguration failed\n");
 		return 0;
@@ -324,7 +331,7 @@ CoreAudioPCM::available_channels(uint32_t device_id, bool input)
 	assert(bufferList);
 	if (!bufferList) { fprintf(stderr, "OUT OF MEMORY\n"); return 0; }
 	bufferList->mNumberBuffers = 0;
-	err = GetPropertyWrapper (_device_ids[device_id], 0, input, kAudioDevicePropertyStreamConfiguration, &size, bufferList);
+	err = GetPropertyWrapper (dev, 0, input, kAudioDevicePropertyStreamConfiguration, &size, bufferList);
 
 	if(kAudioHardwareNoError != err) {
 		fprintf(stderr, "CoreaAudioPCM: kAudioDevicePropertyStreamConfiguration failed\n");
@@ -339,23 +346,31 @@ CoreAudioPCM::available_channels(uint32_t device_id, bool input)
 	return channel_count;
 }
 
+uint32_t
+CoreAudioPCM::available_channels (uint32_t device_id, bool input)
+{
+	const AudioDeviceID dev = device_at (device_id);
+	return dev == kAudioObjectUnknown ? 0 : available_channels_id (dev, input);
+}
+
 void
 CoreAudioPCM::get_stream_latencies(uint32_t device_id, bool input, std::vector<uint32_t>& latencies)
 {
 	OSStatus err;
 	UInt32 size = 0;
 
-	if (device_id >= _n_devices) {
+	const AudioDeviceID dev = device_at (device_id);
+	if (dev == kAudioObjectUnknown) {
 		return;
 	}
 
-	err = GetPropertyInfoWrapper (_device_ids[device_id], 0, input, kAudioDevicePropertyStreams, &size);
+	err = GetPropertyInfoWrapper (dev, 0, input, kAudioDevicePropertyStreams, &size);
 	if (err != noErr) { return; }
 
 	uint32_t stream_count = size / sizeof(UInt32);
 	AudioStreamID streamIDs[stream_count];
 
-	err = GetPropertyWrapper (_device_ids[device_id], 0, input, kAudioDevicePropertyStreams, &size, &streamIDs);
+	err = GetPropertyWrapper (dev, 0, input, kAudioDevicePropertyStreams, &size, &streamIDs);
 	if (err != noErr) {
 		fprintf(stderr, "GetStreamLatencies kAudioDevicePropertyStreams\n");
 		return;
@@ -368,7 +383,7 @@ CoreAudioPCM::get_stream_latencies(uint32_t device_id, bool input, std::vector<u
 		property_address.mSelector = kAudioDevicePropertyStreams;
 		property_address.mScope = input ? kAudioDevicePropertyScopeInput: kAudioDevicePropertyScopeOutput;
 		property_address.mElement = i; // ??
-		err = AudioObjectGetPropertyData(_device_ids[device_id], &property_address, 0, NULL, &size, &stream_latency);
+		err = AudioObjectGetPropertyData(dev, &property_address, 0, NULL, &size, &stream_latency);
 		if (err != noErr) {
 			fprintf(stderr, "GetStreamLatencies kAudioStreamPropertyLatency\n");
 			return;
@@ -389,16 +404,17 @@ CoreAudioPCM::get_latency(uint32_t device_id, bool input)
 	UInt32 lat0 = 0;
 	UInt32 latS = 0;
 
-	if (device_id >= _n_devices) {
+	const AudioDeviceID dev = device_at (device_id);
+	if (dev == kAudioObjectUnknown) {
 		return 0;
 	}
 
-	err = GetPropertyWrapper (_device_ids[device_id], 0, input, kAudioDevicePropertyLatency, &size, &lat0);
+	err = GetPropertyWrapper (dev, 0, input, kAudioDevicePropertyLatency, &size, &lat0);
 	if (err != kAudioHardwareNoError) {
 		fprintf(stderr, "GetLatency kAudioDevicePropertyLatency\n");
 	}
 
-	err = GetPropertyWrapper (_device_ids[device_id], 0, input, kAudioDevicePropertySafetyOffset, &size, &latS);
+	err = GetPropertyWrapper (dev, 0, input, kAudioDevicePropertySafetyOffset, &size, &latS);
 	if (err != kAudioHardwareNoError) {
 		fprintf(stderr, "GetLatency kAudioDevicePropertySafetyOffset\n");
 	}
@@ -451,10 +467,11 @@ CoreAudioPCM::current_sample_rate_id(AudioDeviceID id, bool input) {
 
 float
 CoreAudioPCM::current_sample_rate(uint32_t device_id, bool input) {
-	if (device_id >= _n_devices) {
+	const AudioDeviceID dev = device_at (device_id);
+	if (dev == kAudioObjectUnknown) {
 		return -1;
 	}
-	return current_sample_rate_id(_device_ids[device_id], input);
+	return current_sample_rate_id(dev, input);
 }
 
 float
@@ -507,10 +524,11 @@ CoreAudioPCM::set_device_sample_rate_id (AudioDeviceID id, float rate, bool inpu
 int
 CoreAudioPCM::set_device_sample_rate (uint32_t device_id, float rate, bool input)
 {
-	if (device_id >= _n_devices) {
+	const AudioDeviceID dev = device_at (device_id);
+	if (dev == kAudioObjectUnknown) {
 		return 0;
 	}
-	return set_device_sample_rate_id(_device_ids[device_id], rate, input);
+	return set_device_sample_rate_id(dev, rate, input);
 }
 
 void
@@ -520,78 +538,105 @@ CoreAudioPCM::discover()
 	UInt32 size = 0;
 
 	if (pthread_mutex_trylock (&_discovery_lock)) {
+		_rediscover_pending = true; // someone else scans: rescan when they unlock
 		return;
 	}
 
-	if (_device_ids) {
-		delete _device_ids; _device_ids = 0;
-		free(_device_ins); _device_ins = 0;
-		free(_device_outs); _device_outs = 0;
-	}
-	_devices.clear();
-	_input_devices.clear();
-	_output_devices.clear();
-	_duplex_devices.clear();
+	/* Build everything locally, publish with one swap under _device_map_lock:
+	 * readers on other threads (device_at(), *_device_list()) never see a
+	 * half-built table or freed arrays. No CoreAudio call runs under that lock. */
+	size_t                        n    = 0;
+	AudioDeviceID*                ids  = 0;
+	uint32_t*                     ins  = 0;
+	uint32_t*                     outs = 0;
+	std::map<size_t, std::string> devices, input_devices, output_devices, duplex_devices;
+	auto publish = [&] () {
+		{
+			std::lock_guard<std::mutex> lm (_device_map_lock);
+			std::swap (_n_devices, n);
+			std::swap (_device_ids, ids);
+			std::swap (_device_ins, ins);
+			std::swap (_device_outs, outs);
+			_devices.swap (devices);
+			_input_devices.swap (input_devices);
+			_output_devices.swap (output_devices);
+			_duplex_devices.swap (duplex_devices);
+		}
+		delete [] ids; // the previous table: no reader holds a pointer into it
+		free (ins);
+		free (outs);
+	};
 
 	err = GetHardwarePropertyInfoWrapper (kAudioHardwarePropertyDevices, &size);
 
-	_n_devices = size / sizeof (AudioDeviceID);
-	size = _n_devices * sizeof (AudioDeviceID);
+	n    = size / sizeof (AudioDeviceID);
+	size = n * sizeof (AudioDeviceID);
 
-	_device_ids = new AudioDeviceID[_n_devices];
-	_device_ins = (uint32_t*) calloc(_n_devices, sizeof(uint32_t));
-	_device_outs = (uint32_t*) calloc(_n_devices, sizeof(uint32_t));
+	ids  = new AudioDeviceID[n];
+	ins  = (uint32_t*) calloc (n, sizeof (uint32_t));
+	outs = (uint32_t*) calloc (n, sizeof (uint32_t));
 
-	assert(_device_ins && _device_outs && _device_ids);
-	if (!_device_ins || !_device_outs || !_device_ids) {
-		fprintf(stderr, "OUT OF MEMORY\n");
-		_device_ids = 0;
-		_device_ins = 0;
-		_device_outs = 0;
+	if (!ins || !outs) {
+		fprintf (stderr, "OUT OF MEMORY\n");
+		delete [] ids; ids = 0;
+		free (ins); ins = 0;
+		free (outs); outs = 0;
+		n = 0;
+		publish (); // empty
 		pthread_mutex_unlock (&_discovery_lock);
+		rediscover_if_pending ();
 		return;
 	}
 
-	err = GetHardwarePropertyWrapper (kAudioHardwarePropertyDevices, &size, _device_ids);
+	err = GetHardwarePropertyWrapper (kAudioHardwarePropertyDevices, &size, ids);
 
-	for (size_t idx = 0; idx < _n_devices; ++idx) {
+	for (size_t idx = 0; idx < n; ++idx) {
 		size = 64;
 		char deviceName[64];
-		err = GetPropertyWrapper (_device_ids[idx], 0, 0, kAudioDevicePropertyDeviceName, &size, deviceName);
+		err = GetPropertyWrapper (ids[idx], 0, 0, kAudioDevicePropertyDeviceName, &size, deviceName);
 
 		if (kAudioHardwareNoError != err) {
 			fprintf(stderr, "CoreAudioPCM: device name query failed\n");
 			continue;
 		}
 
-		UInt32 inputChannelCount = available_channels(idx, true);
-		UInt32 outputChannelCount = available_channels(idx, false);
+		UInt32 inputChannelCount  = available_channels_id (ids[idx], true);
+		UInt32 outputChannelCount = available_channels_id (ids[idx], false);
 
 		{
 			std::string dn = deviceName;
-			_device_ins[idx] = inputChannelCount;
-			_device_outs[idx] = outputChannelCount;
+			ins[idx]  = inputChannelCount;
+			outs[idx] = outputChannelCount;
 #ifndef NDEBUG
 			printf("CoreAudio Device: #%ld (id:%lu) '%s' in:%u out:%u\n", idx,
-					(long unsigned int)_device_ids[idx],
+					(long unsigned int)ids[idx],
 					deviceName,
 					(unsigned int)inputChannelCount, (unsigned int)outputChannelCount);
 #endif
 			if (outputChannelCount > 0 || inputChannelCount > 0) {
-				_devices.insert (std::pair<size_t, std::string> (idx, dn));
+				devices.insert (std::pair<size_t, std::string> (idx, dn));
 			}
 			if (inputChannelCount > 0) {
-				_input_devices.insert (std::pair<size_t, std::string> (idx, dn));
+				input_devices.insert (std::pair<size_t, std::string> (idx, dn));
 			}
 			if (outputChannelCount > 0) {
-				_output_devices.insert (std::pair<size_t, std::string> (idx, dn));
+				output_devices.insert (std::pair<size_t, std::string> (idx, dn));
 			}
 			if (outputChannelCount > 0 && inputChannelCount > 0) {
-				_duplex_devices.insert (std::pair<size_t, std::string> (idx, dn));
+				duplex_devices.insert (std::pair<size_t, std::string> (idx, dn));
 			}
 		}
 	}
+	publish ();
 	pthread_mutex_unlock (&_discovery_lock);
+	rediscover_if_pending (); // a change that arrived while we scanned
+}
+
+AudioDeviceID
+CoreAudioPCM::device_at (uint32_t idx) const
+{
+	std::lock_guard<std::mutex> lm (_device_map_lock);
+	return idx < _n_devices ? _device_ids[idx] : kAudioObjectUnknown;
 }
 
 void
@@ -635,20 +680,21 @@ CoreAudioPCM::pcm_stop ()
 
 	_enable_callback = false;
 
-	if (_state == 0) {
+	/* also on a failed start (_state != 0): listeners may already be added and
+	 * must not outlive this start (they call back into |this|). Removing one
+	 * that was never added is a harmless error. */
+	if (_active_device_id > 0) {
 		AudioObjectPropertyAddress prop;
 		prop.mScope = kAudioObjectPropertyScopeGlobal;
 		prop.mElement = 0;
-		if (_active_device_id > 0) {
-			prop.mSelector = kAudioDeviceProcessorOverload;
-			AudioObjectRemovePropertyListener(_active_device_id, &prop, &property_callback_ptr, this);
-			prop.mSelector = kAudioDevicePropertyBufferFrameSize;
-			AudioObjectRemovePropertyListener(_active_device_id, &prop, &property_callback_ptr, this);
-			prop.mSelector = kAudioDevicePropertyNominalSampleRate;
-			AudioObjectRemovePropertyListener(_active_device_id, &prop, &property_callback_ptr, this);
-			prop.mSelector = kAudioDevicePropertyDeviceIsAlive;
-			AudioObjectRemovePropertyListener(_active_device_id, &prop, &property_callback_ptr, this);
-		}
+		prop.mSelector = kAudioDeviceProcessorOverload;
+		AudioObjectRemovePropertyListener(_active_device_id, &prop, &property_callback_ptr, this);
+		prop.mSelector = kAudioDevicePropertyBufferFrameSize;
+		AudioObjectRemovePropertyListener(_active_device_id, &prop, &property_callback_ptr, this);
+		prop.mSelector = kAudioDevicePropertyNominalSampleRate;
+		AudioObjectRemovePropertyListener(_active_device_id, &prop, &property_callback_ptr, this);
+		prop.mSelector = kAudioDevicePropertyDeviceIsAlive;
+		AudioObjectRemovePropertyListener(_active_device_id, &prop, &property_callback_ptr, this);
 	}
 	if (_aggregate_plugin_id) {
 		destroy_aggregate_device();
@@ -723,19 +769,38 @@ CoreAudioPCM::pcm_start (
 	uint32_t device_id_in, uint32_t device_id_out,
 	uint32_t sample_rate, uint32_t samples_per_period,
 	int (process_callback (void*, const uint32_t, const uint64_t)), void *process_arg,
-	PBD::TimingStats& dsp_timer)
+	PBD::TimingStats& dsp_timer,
+	std::string const& input_name, std::string const& output_name)
 {
 
-	assert(_device_ids);
 	std::string errorMsg;
 	_state = -99;
 
-	// "None" = UINT32_MAX
-	if (device_id_out >= _n_devices && device_id_in >= _n_devices) {
-		return -1;
+	pthread_mutex_lock (&_discovery_lock); // excludes discover(): _device_* stable below
+
+	/* resolve names against the table as it is now (a rescan between the
+	 * caller's name_to_id() and here may have re-indexed devices) */
+	auto index_of = [] (std::map<size_t, std::string> const& m, std::string const& name) -> uint32_t {
+		for (auto const& d : m) {
+			if (d.second == name) {
+				return d.first;
+			}
+		}
+		return UINT32_MAX; // e.g. "None"
+	};
+	if (!input_name.empty ()) {
+		device_id_in = index_of (_input_devices, input_name);
+	}
+	if (!output_name.empty ()) {
+		device_id_out = index_of (_output_devices, output_name);
 	}
 
-	pthread_mutex_lock (&_discovery_lock);
+	// "None" = UINT32_MAX
+	if (device_id_out >= _n_devices && device_id_in >= _n_devices) {
+		pthread_mutex_unlock (&_discovery_lock);
+		rediscover_if_pending ();
+		return -1;
+	}
 
 	_process_callback = process_callback;
 	_process_arg = process_arg;
@@ -925,16 +990,17 @@ CoreAudioPCM::pcm_start (
 		cache_port_names (device_id, true);
 		cache_port_names (device_id, false);
 		_state = 0;
-		pthread_mutex_unlock (&_discovery_lock);
 
-		// kick device
+		// kick device (still holding _discovery_lock: error: releases it)
 		if (set_device_buffer_size_id(_active_device_id, samples_per_period)) {
 			errorMsg="kAudioDevicePropertyBufferFrameSize"; _state = -11; goto error;
 		}
 
+		pthread_mutex_unlock (&_discovery_lock);
+		rediscover_if_pending ();
 		return 0;
 	}
-	errorMsg = "AudioOutputUnitStart"; _state = -10;
+	errorMsg = "AudioOutputUnitStart"; _state = -13;
 
 error:
 	assert (_state != 0);
@@ -944,12 +1010,21 @@ error:
 		char fcc[5] = { (char)(e >> 24), (char)(e >> 16), (char)(e >> 8), (char)e, 0 };
 		bool printable = true;
 		for (int i = 0; i < 4; ++i) { printable &= (fcc[i] >= 0x20 && fcc[i] < 0x7f); }
-		fprintf(stderr, "CoreaudioPCM Error: %s failed (OSStatus %d%s%s%s) in=%s out=%s rate=%u\n",
-				errorMsg.c_str(), (int)err, printable ? " '" : "", printable ? fcc : "", printable ? "'" : "",
+		/* several paths fail without an OSStatus (err still noErr): don't print a misleading 0 */
+		char status[32] = "";
+		if (err != noErr) {
+			snprintf (status, sizeof (status), " (OSStatus %d%s%s%s)", (int)err, printable ? " '" : "", printable ? fcc : "", printable ? "'" : "");
+		}
+		fprintf(stderr, "CoreaudioPCM Error: %s failed%s in=%s out=%s rate=%u\n",
+				errorMsg.c_str(), status,
 				_devices.count (device_id_in) ? _devices[device_id_in].c_str() : "-",
 				_devices.count (device_id_out) ? _devices[device_id_out].c_str() : "-",
 				sample_rate);
 	}
+	/* every path to error: holds _discovery_lock exactly once. Release it before
+	 * pcm_stop(): that destroys a duplex aggregate and re-runs discover(),
+	 * which only try-locks (a held lock would leave a stale device list). */
+	pthread_mutex_unlock (&_discovery_lock);
 	{
 		const int failed_state = _state;
 		pcm_stop(); // sets _state = -1; keep the real cause for CoreAudioBackend::_start()
@@ -957,8 +1032,19 @@ error:
 	}
 	_enable_callback = false;
 	_active_device_id = 0;
-	pthread_mutex_unlock (&_discovery_lock);
+	rediscover_if_pending ();
 	return -1;
+}
+
+/* a device change arrived while pcm_start() or another discover() held
+ * _discovery_lock (discover() only try-locks): rescan now and notify, or the
+ * change would be lost */
+void
+CoreAudioPCM::rediscover_if_pending ()
+{
+	if (_rediscover_pending.exchange (false)) {
+		hw_changed_callback ();
+	}
 }
 
 void
@@ -1158,7 +1244,8 @@ CoreAudioPCM::workgroup (os_workgroup_t& workgroup)
 void
 CoreAudioPCM::launch_control_app (uint32_t device_id)
 {
-	if (device_id >= _n_devices) {
+	const AudioDeviceID dev = device_at (device_id);
+	if (dev == kAudioObjectUnknown) {
 		return;
 	}
 
@@ -1166,7 +1253,7 @@ CoreAudioPCM::launch_control_app (uint32_t device_id)
 	UInt32 size = sizeof (config_app);
 	OSStatus err;
 
-	err = GetPropertyWrapper(_device_ids[device_id], 0, false, kAudioDevicePropertyConfigurationApplication, &size, &config_app);
+	err = GetPropertyWrapper(dev, 0, false, kAudioDevicePropertyConfigurationApplication, &size, &config_app);
 	if (kAudioHardwareNoError != err) {
 		return;
 	}

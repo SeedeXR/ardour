@@ -101,6 +101,7 @@ CoreAudioBackend::CoreAudioBackend (AudioEngine& e, AudioBackendInfo& info)
 	, _freewheel_ack (false)
 	, _reinit_thread_callback (false)
 	, _measure_latency (false)
+	, _workgroup_warned (false)
 	, _last_process_start (0)
 	, _input_audio_device("")
 	, _output_audio_device("")
@@ -497,7 +498,9 @@ CoreAudioBackend::_start (bool for_latency_measurement)
 	_pcmio->set_buffer_size_callback (buffer_size_callback_ptr, this);
 	_pcmio->set_sample_rate_callback (sample_rate_callback_ptr, this);
 
-	_pcmio->pcm_start (device1, device2, _samplerate, _samples_per_period, process_callback_ptr, this, dsp_stats[AudioBackend::DeviceWait]);
+	_workgroup_warned = false;
+	_pcmio->pcm_start (device1, device2, _samplerate, _samples_per_period, process_callback_ptr, this, dsp_stats[AudioBackend::DeviceWait],
+	                   _input_audio_device, _output_audio_device);
 #ifndef NDEBUG
 	printf("STATE: %d\n", _pcmio->state ());
 #endif
@@ -551,6 +554,10 @@ CoreAudioBackend::_start (bool for_latency_measurement)
 	case -12:
 		PBD::error << _("CoreAudioBackend: cannot create aggregate device.") << endmsg;
 		error_code = DeviceConfigurationNotSupportedError;
+		break;
+	case -13:
+		PBD::error << _("CoreAudioBackend: failed to start the audio device.") << endmsg;
+		error_code = AudioDeviceIOError;
 		break;
 	default:
 		PBD::error << _("CoreAudioBackend: initialization failure.") << endmsg;
@@ -774,8 +781,13 @@ CoreAudioBackend::coreaudio_process_thread (void *arg)
 {
 	ThreadData* td = reinterpret_cast<ThreadData*> (arg);
 
+	/* Failures below go to stderr (stderr.log in bundles): DEBUG_TRACE is
+	 * compiled out of release builds, and a thread without RT policy or outside
+	 * the device workgroup is a likely xrun cause. Not PBD::warning: all process
+	 * threads start at once and the Transmitter streams are not thread-safe;
+	 * one fprintf is (stdio locks per call). */
 	if (pbd_mach_set_realtime_policy (pthread_self (), td->period_ns, false)) {
-		DEBUG_TRACE (PBD::DEBUG::BackendThreads, "AudioEngine: process thread failed to set mach realtime policy.\n");
+		fprintf (stderr, "CoreAudioBackend: process thread failed to set mach realtime policy\n");
 	}
 
 #if MAC_OS_X_VERSION_MAX_ALLOWED >= 110000
@@ -784,19 +796,16 @@ CoreAudioBackend::coreaudio_process_thread (void *arg)
 		int res = os_workgroup_join (td->_workgroup, &td->_join_token);
 		switch (res) {
 			case 0:
-				DEBUG_TRACE (PBD::DEBUG::BackendThreads, "AudioEngine: process thread joined AUHAL workgroup.");
+				DEBUG_TRACE (PBD::DEBUG::BackendThreads, "AudioEngine: process thread joined AUHAL workgroup.\n");
 				break;
 			case EALREADY:
-				DEBUG_TRACE (PBD::DEBUG::BackendThreads, "AudioEngine: process thread is already in a workgroup.");
-				td->_joined_workgroup = false;
-				break;
-			case EINVAL:
-				DEBUG_TRACE (PBD::DEBUG::BackendThreads, "AudioEngine: invalid workgroup for process thread.");
+				/* not an error: the thread already is in a workgroup */
+				DEBUG_TRACE (PBD::DEBUG::BackendThreads, "AudioEngine: process thread is already in a workgroup.\n");
 				td->_joined_workgroup = false;
 				break;
 			default:
 				td->_joined_workgroup = false;
-				DEBUG_TRACE (PBD::DEBUG::BackendThreads, "AudioEngine: process thread failed to join AUHAL workgroup.");
+				fprintf (stderr, "CoreAudioBackend: process thread failed to join the audio device workgroup (error %d)\n", res);
 				break;
 		}
 	}
@@ -825,6 +834,10 @@ CoreAudioBackend::create_process_thread (std::function<void()> func)
 		td->_joined_workgroup = true;
 	} else {
 		td->_joined_workgroup = false;
+		if (!_workgroup_warned) { // once per engine start, not once per thread
+			_workgroup_warned = true;
+			PBD::warning << _("AudioEngine: the audio device has no IO workgroup; process threads run outside it.") << endmsg;
+		}
 	}
 #endif
 

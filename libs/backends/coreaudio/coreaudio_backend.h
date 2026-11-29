@@ -330,6 +330,7 @@ class CoreAudioBackend : public AudioBackend, public PortEngineSharedImpl {
 	bool  _freewheel_ack;
 	bool  _reinit_thread_callback;
 	bool  _measure_latency;
+	bool  _workgroup_warned; /* "no IO workgroup" logged for this engine start */
 
 	uint64_t _last_process_start;
 

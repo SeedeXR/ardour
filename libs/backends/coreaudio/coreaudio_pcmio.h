@@ -32,7 +32,9 @@
 
 #undef nil
 
+#include <atomic>
 #include <map>
+#include <mutex>
 #include <vector>
 #include <string>
 
@@ -57,14 +59,18 @@ public:
 	uint32_t n_capture_channels (void) const { return _capture_channels; }
 
 	void     discover();
-	void     device_list (std::map<size_t, std::string> &devices) const { devices = _devices;}
-	void     input_device_list (std::map<size_t, std::string> &devices) const { devices = _input_devices;}
-	void     output_device_list (std::map<size_t, std::string> &devices) const { devices = _output_devices;}
-	void     duplex_device_list (std::map<size_t, std::string> &devices) const { devices = _duplex_devices;}
+	/* discover() rebuilds these maps on CoreAudio's notification thread
+	 * (hot-plug): copy under _device_map_lock. Not _discovery_lock: pcm_start()
+	 * holds that while spinning the run loop, which re-enters the GUI. */
+	void     device_list (std::map<size_t, std::string> &devices) const { std::lock_guard<std::mutex> lm (_device_map_lock); devices = _devices; }
+	void     input_device_list (std::map<size_t, std::string> &devices) const { std::lock_guard<std::mutex> lm (_device_map_lock); devices = _input_devices; }
+	void     output_device_list (std::map<size_t, std::string> &devices) const { std::lock_guard<std::mutex> lm (_device_map_lock); devices = _output_devices; }
+	void     duplex_device_list (std::map<size_t, std::string> &devices) const { std::lock_guard<std::mutex> lm (_device_map_lock); devices = _duplex_devices; }
 
 	int      available_sample_rates (uint32_t device_id, std::vector<float>& sampleRates);
 	int      available_buffer_sizes (uint32_t device_id, std::vector<uint32_t>& sampleRates);
 	uint32_t available_channels (uint32_t device_id, bool input);
+	uint32_t available_channels_id (AudioDeviceID dev, bool input);
 	float    current_sample_rate (uint32_t device_id, bool input = false);
 	uint32_t get_latency (uint32_t device_id, bool input);
 
@@ -89,7 +95,11 @@ public:
 			uint32_t samples_per_period,
 			int (process_callback (void*, const uint32_t, const uint64_t)),
 			void * process_arg,
-			PBD::TimingStats& dsp_timer
+			PBD::TimingStats& dsp_timer,
+			/* names (if given) are re-resolved to indices under _discovery_lock: the
+			 * caller's indices may be stale after a hot-plug rescan */
+			std::string const& input_name = std::string (),
+			std::string const& output_name = std::string ()
 		);
 
 	void     set_error_callback (
@@ -221,6 +231,14 @@ private:
 	std::map<size_t, std::string> _input_devices;
 	std::map<size_t, std::string> _output_devices;
 	std::map<size_t, std::string> _duplex_devices;
+	mutable std::mutex            _device_map_lock; ///< the 4 maps above; held only to copy/swap
+	std::atomic<bool>             _rediscover_pending {false};
+	/** device index -> AudioDeviceID under _device_map_lock (kAudioObjectUnknown
+	 * if out of range). _device_ids/_n_devices are swapped by discover() on
+	 * CoreAudio's notification thread: never index them unlocked outside
+	 * pcm_start()/pcm_stop() (which hold _discovery_lock, excluding discover()) */
+	AudioDeviceID                 device_at (uint32_t idx) const;
+	void                          rediscover_if_pending ();
 	uint32_t * _device_ins;
 	uint32_t * _device_outs;
 	std::vector<std::string> _input_names;
