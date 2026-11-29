@@ -55,7 +55,13 @@ Newest session first. Timestamps `YYYY-MM-DD hh:mm:ss` (local). Each session: Do
 - Hot-plug test: callback state in a shared_ptr captured by value, explicit disconnect, Dummy backend restored.
 - RWLock nits (per-thread map growth, raw cross-thread unlock) documented as accepted trade-offs in rwlock.cc/rwlock.h.
 
+### Result (2026-11-29 ~11:20)
+- Pushed `d98908293e..2c6591c9c8` to SeedeXR/ardour (5 commits). CI run 46239102297: **all green** (deps incl. liblrdf build, configure feature asserts, build, unit 6 suites incl. DeviceHotplugTest — the CoreAudio test ran, the runner has a default device —, smoke, package, packaged-app smoke with and without Homebrew). Dummy realtime ratio on the runner: 0.17. Artifacts: DMG 83.8 MB + build-logs.
+- Final local reviews: 7 rounds of /code-review + ponytail passes; last round reported no regressions.
+- Open: user-only items in todo.md.
+
 ### Next
+- User checks (todo.md): GUI smoke, DJI retest, contrast, hot-plug prompt with the real receiver.
 - Push, watch CI (`gh run list -R SeedeXR/ardour`), fix anything red.
 - User-only items in todo.md (manual GUI test, DJI retest, visual contrast check, Developer ID, upstreaming approval, optional deps decision).
 

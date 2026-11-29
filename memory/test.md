@@ -22,7 +22,7 @@ An implementation is **incomplete** until every applicable test passes and perfo
 | Unit (cppunit) | `tools/macos/ci.sh unit` | 6 suites / 166 tests OK (pbd 42 incl. `concurrent_readers_test` regression, temporal 37, evoral 17, midi++2 3, audiographer 45, ardour 22). Excluded on macOS: `RWLockTest::run_thread_sequence_test` (see todo backlog). Needs `TMPDIR` without symlinks (script handles it) |
 | Smoke/integration | `tools/macos/smoke.sh [App]` | 17 checks OK: engine start, session create, track + auto-connect, arm, record 2 s (peak 0.126), playback, save, export WAV. Stable 5/5 runs |
 | Regression (CoreAudio) | headless device matrix (see instruction.md) | in/out pairs incl. BT headset @16 kHz start; failures report the real cause |
-| CI | `.github/workflows/macos.yml` | actionlint + shellcheck clean; runs on SeedeXR/ardour |
+| CI | `.github/workflows/macos.yml` | green on SeedeXR/ardour (run 46239102297, 2026-11-29) |
 | Performance | `SMOKE_SCRIPT=bench.lua /usr/bin/time -l tools/macos/smoke.sh [App]` | prints `BENCH <metric> <value>`; baselines below |
 
 ## Incremental validation
