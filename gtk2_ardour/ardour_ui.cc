@@ -644,6 +644,137 @@ the audio backend and save the session."), PROGRAM_NAME);
 	}
 }
 
+/* Hot-plug, like macOS / CapCut: log every device that comes or goes, and when
+ * one is connected while the engine runs, offer to use it. Never switches on
+ * its own (that would stop the engine under a running session).
+ * Runs in the GUI thread (DeviceListChanged is connected with gui_context):
+ * backends enumerate devices non-thread-safely, and the Audio/MIDI Setup
+ * dialog enumerates in this thread too. */
+void
+ARDOUR_UI::audio_device_list_changed ()
+{
+	std::shared_ptr<AudioBackend> be       = AudioEngine::instance ()->current_backend ();
+	const std::string             be_name  = be ? be->name () : std::string ();
+	std::set<std::string>         now      = AudioEngine::instance ()->device_names ();
+	std::vector<std::string>      added, removed;
+	if (be_name != _known_audio_devices_backend) {
+		/* backend switched without an engine start yet: re-baseline silently */
+		_known_audio_devices_backend = be_name;
+		_known_audio_devices.swap (now);
+		return;
+	}
+	AudioEngine::diff_device_names (_known_audio_devices, now, added, removed);
+	_known_audio_devices.swap (now);
+
+	for (auto const& n : removed) {
+		info << string_compose (_("Audio device disconnected: %1"), n) << endmsg;
+		fprintf (stderr, "ARDOUR_UI: audio device disconnected: %s\n", n.c_str ()); // stderr.log trace
+	}
+	for (auto const& n : added) {
+		info << string_compose (_("Audio device connected: %1"), n) << endmsg;
+		fprintf (stderr, "ARDOUR_UI: audio device connected: %s\n", n.c_str ());
+	}
+
+	if (added.empty () || _device_prompt_open || !device_switch_possible ()) {
+		/* engine stopped: the Audio/MIDI Setup device lists refresh by themselves.
+		 * Prompt already open: logged only. */
+		return;
+	}
+	/* ponytail: several devices in one update -> offer the first, the rest are logged.
+	 * Not modal from here: this runs inside the cross-thread request handler,
+	 * whose GLib source does not recurse; a nested modal would stall every
+	 * other GUI request until answered. Offer from an idle callback instead. */
+	_device_prompt_open = true;
+	Glib::signal_idle ().connect (sigc::bind (sigc::mem_fun (*this, &ARDOUR_UI::offer_audio_device), added.front ()));
+}
+
+bool
+ARDOUR_UI::offer_audio_device (std::string name)
+{
+	offer_audio_device_dialog (name);
+	_device_prompt_open = false;
+	return false; // one-shot idle
+}
+
+void
+ARDOUR_UI::offer_audio_device_dialog (std::string const& name)
+{
+	if (!device_switch_possible ()) {
+		return;
+	}
+	std::shared_ptr<AudioBackend> backend  = AudioEngine::instance ()->current_backend ();
+	const bool                    separate = backend->use_separate_input_and_output_devices ();
+	auto listed = [&name] (std::vector<AudioBackend::DeviceStatus> const& v) {
+		return std::find_if (v.begin (), v.end (), [&name] (AudioBackend::DeviceStatus const& d) { return d.name == name && d.available; }) != v.end ();
+	};
+	const bool can_in  = !separate || listed (backend->enumerate_input_devices ());
+	const bool can_out = !separate || listed (backend->enumerate_output_devices ());
+	if (!can_in && !can_out) {
+		return;
+	}
+
+	enum { UseInput = 1, UseOutput, UseBoth };
+	ArdourMessageDialog msg (_main_window, string_compose (_("Audio device connected:\n\n%1\n\nUse it with %2?"), name, PROGRAM_NAME),
+	                         false, Gtk::MESSAGE_QUESTION, Gtk::BUTTONS_NONE);
+	msg.add_button (_("Not now"), Gtk::RESPONSE_CANCEL);
+	if (!separate) {
+		msg.add_button (_("Use it"), UseBoth); // one device does both
+	} else {
+		if (can_in) {
+			msg.add_button (_("Use as input"), UseInput);
+		}
+		if (can_out) {
+			msg.add_button (_("Use as output"), UseOutput);
+		}
+		if (can_in && can_out) {
+			msg.add_button (_("Use for both"), UseBoth);
+		}
+	}
+	msg.set_default_response (Gtk::RESPONSE_CANCEL);
+
+	const int r = msg.run ();
+	msg.hide ();
+	if (r != UseInput && r != UseOutput && r != UseBoth) {
+		return;
+	}
+
+	/* the world may have changed while the dialog was up */
+	if (!device_switch_possible ()) {
+		return;
+	}
+	if (AudioEngine::instance ()->device_names ().count (name) == 0) {
+		ArdourMessageDialog gone (_main_window, string_compose (_("Audio device %1 was disconnected."), name));
+		gone.run ();
+		return;
+	}
+	EngineControl* amd = dynamic_cast<EngineControl*> (audio_midi_setup.get (true));
+	if (amd && amd->switch_device (name, r != UseOutput, r != UseInput)) {
+		info << string_compose (_("Now using audio device: %1"), name) << endmsg;
+	}
+}
+
+void
+ARDOUR_UI::rebaseline_audio_devices ()
+{
+	std::shared_ptr<AudioBackend> be = AudioEngine::instance ()->current_backend ();
+	_known_audio_devices             = AudioEngine::instance ()->device_names (); // present now: not "new"
+	_known_audio_devices_backend     = be ? be->name () : std::string ();
+}
+
+/** engine running under Ardour's control (not e.g. external JACK), not recording */
+bool
+ARDOUR_UI::device_switch_possible () const
+{
+	if (!AudioEngine::instance ()->current_backend () || !AudioEngine::instance ()->running () || !AudioEngine::instance ()->setup_required ()) {
+		return false;
+	}
+	if (_session && _session->actively_recording ()) {
+		info << _("Not offering to switch audio devices while recording.") << endmsg;
+		return false;
+	}
+	return true;
+}
+
 void
 ARDOUR_UI::post_engine ()
 {
@@ -664,6 +795,10 @@ ARDOUR_UI::post_engine ()
 	AudioEngine::instance()->BufferSizeChanged.connect (forever_connections, MISSING_INVALIDATOR, std::bind (&ARDOUR_UI::update_sample_rate, this), gui_context());
 	AudioEngine::instance()->Halted.connect_same_thread (halt_connection, std::bind (&ARDOUR_UI::engine_halted, this, _1, false));
 	AudioEngine::instance()->BecameSilent.connect (forever_connections, MISSING_INVALIDATOR, std::bind (&ARDOUR_UI::audioengine_became_silent, this), gui_context());
+	rebaseline_audio_devices ();
+	/* (re)started, possibly on another backend: diff later events against its devices */
+	AudioEngine::instance()->Running.connect (forever_connections, MISSING_INVALIDATOR, std::bind (&ARDOUR_UI::rebaseline_audio_devices, this), gui_context());
+	AudioEngine::instance()->DeviceListChanged.connect (forever_connections, MISSING_INVALIDATOR, std::bind (&ARDOUR_UI::audio_device_list_changed, this), gui_context());
 
 	if (setup_windows ()) {
 		throw failed_constructor (); // TODO catch me if you can

@@ -23,6 +23,7 @@
  */
 
 #include <cmath>
+#include <algorithm>
 #include <exception>
 #include <map>
 #include <vector>
@@ -519,6 +520,59 @@ EngineControl::start_engine ()
 		msg.run ();
 	}
 	return rv == 0;
+}
+
+bool
+EngineControl::switch_device (std::string const& name, bool input, bool output)
+{
+	std::shared_ptr<ARDOUR::AudioBackend> backend = ARDOUR::AudioEngine::instance ()->current_backend ();
+	if (!backend || !_have_control) {
+		error << string_compose (_("Cannot switch to audio device %1: the audio engine is not under %2's control"), name, PROGRAM_NAME) << endmsg;
+		return false;
+	}
+	const bool        separate = backend->use_separate_input_and_output_devices ();
+	const std::string prev_in  = get_input_device_name ();
+	const std::string prev_out = get_output_device_name ();
+	const std::string prev_dev = get_device_name ();
+
+	if (ARDOUR::AudioEngine::instance ()->running () && !stop_engine ()) {
+		error << string_compose (_("Could not stop the audio engine to switch to %1"), name) << endmsg;
+		return false;
+	}
+	device_list_changed (); // make sure the combos list the new device
+
+	/* set_active_text() blanks a combo when the text is not listed: check after */
+	if (separate) {
+		input_device_combo.set_active_text (input ? name : prev_in);
+		output_device_combo.set_active_text (output ? name : prev_out);
+	} else {
+		device_combo.set_active_text (name);
+	}
+	const bool selected = separate ? (get_input_device_name () == (input ? name : prev_in) && get_output_device_name () == (output ? name : prev_out))
+	                               : get_device_name () == name;
+	if (selected) {
+		info << string_compose (_("Switching audio %1 to %2"), input && output ? _("input and output") : input ? _("input") : _("output"), name) << endmsg;
+		if (start_engine ()) {
+			return true;
+		}
+	} else {
+		error << string_compose (_("Audio device %1 is no longer available"), name) << endmsg;
+	}
+
+	/* failed: back to the previous devices, never leave the session without an engine */
+	warning << _("Restoring the previous audio devices") << endmsg;
+	if (separate) {
+		input_device_combo.set_active_text (prev_in);
+		output_device_combo.set_active_text (prev_out);
+	} else {
+		device_combo.set_active_text (prev_dev);
+	}
+	if (!start_engine ()) {
+		error << _("The audio engine is stopped: the previous audio devices could not be restarted either. Choose a device in Window > Audio/MIDI Setup.") << endmsg;
+		ArdourMessageDialog msg (*this, _("The audio engine is stopped.\n\nNeither the new nor the previous audio device could be started.\nChoose a device in Window > Audio/MIDI Setup."));
+		msg.run ();
+	}
+	return false;
 }
 
 bool
@@ -2330,16 +2384,26 @@ std::string
 EngineControl::sample_rate_error () const
 {
 	std::shared_ptr<ARDOUR::AudioBackend> backend = ARDOUR::AudioEngine::instance ()->current_backend ();
+	const bool         separate = backend->use_separate_input_and_output_devices ();
 	std::vector<float> rates;
-	if (backend->use_separate_input_and_output_devices ()) {
+	if (separate) {
 		rates = backend->available_sample_rates2 (get_input_device_name (), get_output_device_name ());
 	} else {
 		rates = backend->available_sample_rates (get_device_name ());
 	}
+	if (std::find (rates.begin (), rates.end (), get_rate ()) != rates.end ()) {
+		/* listed but refused: the device failed for another reason */
+		return string_compose (_("Cannot set sample rate to %1 (the device refused it)."), rate_as_string (get_rate ()));
+	}
+	if (rates.empty () && separate && get_input_device_name () != ARDOUR::AudioBackend::get_standard_device_name (ARDOUR::AudioBackend::DeviceNone) && get_output_device_name () != ARDOUR::AudioBackend::get_standard_device_name (ARDOUR::AudioBackend::DeviceNone)) {
+		std::string msg = string_compose (_("Cannot set sample rate to %1: the selected input and output devices have no sample rate in common."), rate_as_string (get_rate ()));
+		if (backend->name () == X_("CoreAudio")) {
+			msg += _("\n(A Bluetooth headset microphone usually forces 16 kHz on the headset; pick a different input or output.)");
+		}
+		return msg;
+	}
 	if (rates.empty ()) {
-		return string_compose (_("Cannot set sample rate to %1: the selected input and output devices have no sample rate in common.\n"
-		                         "(A Bluetooth headset microphone usually forces 16 kHz on the headset; pick a different input or output.)"),
-		                       rate_as_string (get_rate ()));
+		return string_compose (_("Cannot set sample rate to %1: the device reports no supported sample rates."), rate_as_string (get_rate ()));
 	}
 	std::string avail;
 	for (auto r : rates) {
@@ -2465,11 +2529,19 @@ EngineControl::push_state_to_backend (bool start)
 		 */
 
 		if (change_rate && !backend->can_change_sample_rate_when_running ()) {
-			return push_error (_("The audio system cannot change the sample rate while running."));
+			/* externally controlled backend (e.g. JACK): logged as a warning; Start still
+			 * fails as upstream, and its dialog now shows this reason */
+			_push_error = _("The audio system cannot change the sample rate while running.");
+			warning << _push_error << endmsg;
+			return 1;
 		}
 
 		if (change_bufsize && !backend->can_change_buffer_size_when_running ()) {
-			return push_error (_("The audio system cannot change the buffer size while running."));
+			/* externally controlled backend (e.g. JACK): logged as a warning; Start still
+			 * fails as upstream, and its dialog now shows this reason */
+			_push_error = _("The audio system cannot change the buffer size while running.");
+			warning << _push_error << endmsg;
+			return 1;
 		}
 
 		if (change_rate) {

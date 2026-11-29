@@ -35,6 +35,7 @@
 #include <time.h>
 
 #include <list>
+#include <set>
 #include <cmath>
 
 #include "pbd/xml++.h"
@@ -800,6 +801,15 @@ private:
 
 	PBD::ScopedConnectionList forever_connections;
 	PBD::ScopedConnection halt_connection;
+	/* audio device hot-plug (GUI thread) */
+	void                  audio_device_list_changed ();
+	void                  rebaseline_audio_devices ();
+	bool                  offer_audio_device (std::string name);
+	void                  offer_audio_device_dialog (std::string const& name);
+	bool                  device_switch_possible () const;
+	std::set<std::string> _known_audio_devices;
+	std::string           _known_audio_devices_backend; ///< backend the snapshot belongs to
+	bool                  _device_prompt_open = false;
 	PBD::ScopedConnection editor_meter_connection;
 
 	/* these are used only in response to a platform-specific "ShouldQuit" signal */

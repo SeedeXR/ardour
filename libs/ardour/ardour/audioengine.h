@@ -175,6 +175,19 @@ class LIBARDOUR_API AudioEngine : public PortManager, public SessionHandlePtr
 
 	PBD::Signal<void()> DeviceListChanged;
 
+	/** Names of the available devices of the current backend, input and output
+	 * merged; "None" and Ardour's own private aggregate device excluded.
+	 * Hot-plug: diff two snapshots with diff_device_names().
+	 * Enumerates through the backend: call it from the thread that also does
+	 * the other enumeration (the GUI thread), backends are not thread-safe there.
+	 */
+	std::set<std::string> device_names () const;
+
+	/** sorted set difference: names in @a after but not @a before go to
+	 * @a added, the reverse to @a removed (both cleared first) */
+	static void diff_device_names (std::set<std::string> const& before, std::set<std::string> const& after,
+	                               std::vector<std::string>& added, std::vector<std::string>& removed);
+
 	/* this signal is sent if the backend ever disconnects us */
 
 	PBD::Signal<void(const char*)> Halted;
@@ -311,6 +324,7 @@ class LIBARDOUR_API AudioEngine : public PortManager, public SessionHandlePtr
 	void stop_hw_event_processing();
 	void do_reset_backend();
 	void do_devicelist_update();
+
 
 	typedef std::map<std::string,AudioBackendInfo*> BackendMap;
 	BackendMap _backends;

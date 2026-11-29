@@ -58,6 +58,11 @@ public:
 
 	void set_desired_sample_rate (uint32_t);
 
+	/** Hot-plug "use this device": stop the engine if needed, select @a name
+	 * as input and/or output, start again. Errors are shown like a manual
+	 * Start. Returns true when the engine runs with the new device. */
+	bool switch_device (std::string const& name, bool input, bool output);
+
 private:
 	Gtk::Notebook notebook;
 

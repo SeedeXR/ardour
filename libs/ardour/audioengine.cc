@@ -24,7 +24,9 @@
  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
  */
 
+#include <algorithm>
 #include <cerrno>
+#include <iterator>
 #include <vector>
 #include <exception>
 #include <stdexcept>
@@ -759,6 +761,40 @@ AudioEngine::do_devicelist_update()
 	}
 }
 
+
+void
+AudioEngine::diff_device_names (std::set<std::string> const& before, std::set<std::string> const& after,
+                                 std::vector<std::string>& added, std::vector<std::string>& removed)
+{
+	added.clear ();
+	removed.clear ();
+	std::set_difference (after.begin (), after.end (), before.begin (), before.end (), std::back_inserter (added));
+	std::set_difference (before.begin (), before.end (), after.begin (), after.end (), std::back_inserter (removed));
+}
+
+std::set<std::string>
+AudioEngine::device_names () const
+{
+	std::set<std::string> names;
+	if (!_backend) {
+		return names;
+	}
+	std::vector<AudioBackend::DeviceStatus> devs;
+	if (_backend->use_separate_input_and_output_devices ()) {
+		devs = _backend->enumerate_input_devices ();
+		std::vector<AudioBackend::DeviceStatus> out = _backend->enumerate_output_devices ();
+		devs.insert (devs.end (), out.begin (), out.end ());
+	} else {
+		devs = _backend->enumerate_devices ();
+	}
+	const std::string none = AudioBackend::get_standard_device_name (AudioBackend::DeviceNone);
+	for (auto const& d : devs) {
+		if (d.available && d.name != none && d.name != X_("ArdourDuplex") /* CoreAudio backend's own aggregate */) {
+			names.insert (d.name);
+		}
+	}
+	return names;
+}
 
 void
 AudioEngine::start_hw_event_processing()
