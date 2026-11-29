@@ -50,7 +50,15 @@ jobs:
           dmg=$(ls output/Ardour-*.dmg)
           mnt=$(hdiutil attach -nobrowse -readonly "$dmg" | awk -F'\t' '/\/Volumes\//{print $NF}')
           codesign --verify --deep --strict "$mnt"/Ardour9.app
+          # optional features bundled (JACK backend is weak-linked: module only)
+          test -f "$mnt"/Ardour9.app/Contents/lib/backends/libjack_audiobackend.dylib
+          test -f "$mnt"/Ardour9.app/Contents/lib/surfaces/libardour_websockets.dylib
           tools/macos/smoke.sh "$mnt"/Ardour9.app
+          # same again with Homebrew unreadable: the bundle must be self-contained
+          # (--version: dyld loads every GUI dylib at launch; 134 = missing library)
+          nobrew='(version 1)(allow default)(deny file-read* (subpath "/opt/homebrew"))'
+          ARDOUR_BUNDLED=true sandbox-exec -p "$nobrew" "$mnt"/Ardour9.app/Contents/MacOS/Ardour9 --version
+          SMOKE_EXPECT_JACK=0 sandbox-exec -p "$nobrew" tools/macos/smoke.sh "$mnt"/Ardour9.app # no libjack without Homebrew
           hdiutil detach "$mnt"
 
       - uses: actions/upload-artifact@v4

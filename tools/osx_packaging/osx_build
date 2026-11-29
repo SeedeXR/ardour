@@ -310,17 +310,23 @@ if test x$WITH_NLS != x ; then
 		done
 	done
 
+	# Only glib's catalog (GTK is our own ytk, with its own .mo): a shared prefix
+	# (e.g. --stack $(brew --prefix)) holds catalogs of unrelated packages too
+	copy_stack_locale () {
+		[ -f "$GTKSTACK_ROOT/share/locale/$1/LC_MESSAGES/glib20.mo" ] || return 0
+		mkdir -p "$Locale/$1/LC_MESSAGES" && cp "$GTKSTACK_ROOT/share/locale/$1/LC_MESSAGES/glib20.mo" "$Locale/$1/LC_MESSAGES/"
+	}
 	for l in $LINGUAS
 	do
 		if [ -d $GTKSTACK_ROOT/share/locale/$l ] ; then
 			echo "Copying GTK i18n files for $l..."
-			cp -r $GTKSTACK_ROOT/share/locale/$l $Locale
+			copy_stack_locale $l
 		else
 			# try with just the language spec
 			just_lang=`echo $l | sed 's/_[A-Z][A-Z]$//'`
 			if [ -d $GTKSTACK_ROOT/share/locale/$just_lang ] ; then
 				echo "Copying GTK i18n files for $l..."
-				cp -r $GTKSTACK_ROOT/share/locale/$just_lang $Locale
+				copy_stack_locale $just_lang
 			fi
 		fi
 	done
@@ -413,6 +419,7 @@ done
 # US2400 data
 # got to be careful with names here
 for x in $BUILD_ROOT/../share/us2400/*.device $BUILD_ROOT/../share/us2400/*.profile ; do
+	[ -e "$x" ] || continue # unmatched glob (upstream ships no .device files)
 	cp "$x" $US2400
 done
 
@@ -542,8 +549,11 @@ while [ true ] ; do
 				if echo $dep | grep -sq '^libs' ; then
 					cp $BUILD_ROOT/$dep $Frameworks
 				elif echo $dep | grep -sq '^@rpath/' ; then
-					# e.g. Homebrew brotli links @rpath/libbrotlicommon
-					cp $GTKSTACK_ROOT/lib/$base $Frameworks || { echo "cannot resolve $dep (from $file)"; exit 1; }
+					# e.g. Homebrew brotli links @rpath/libbrotlicommon; keg-only
+					# formulas (icu4c, curl, ..) are only under $GTKSTACK_ROOT/opt/*/lib
+					src=`ls $GTKSTACK_ROOT/lib/$base $GTKSTACK_ROOT/opt/*/lib/$base 2>/dev/null | head -n 1`
+					test -n "$src" || { echo "cannot resolve $dep (from $file) in $GTKSTACK_ROOT/lib or $GTKSTACK_ROOT/opt/*/lib"; exit 1; }
+					cp "$src" $Frameworks || exit 1
 				else
 					cp $dep $Frameworks
 				fi
@@ -917,8 +927,8 @@ elif test -z "$LIVETRAX" -a -z "$VBM" ; then
 fi
 
 echo "Setting Bundled Media dir/file permissions"
-find "${MediaClips}" -type d -exec chmod 755 "{}" \;
-find "${MediaClips}" -type f -exec chmod 644 "{}" \;
+find "${PRODUCT_PKG_DIR}/${MediaClips}" -type d -exec chmod 755 "{}" \;
+find "${PRODUCT_PKG_DIR}/${MediaClips}" -type f -exec chmod 644 "{}" \;
 
 ################################################################################
 if test -n "$MIXBUS"; then
@@ -940,6 +950,20 @@ fi
 
 if test -n "$CLEANBUILD"; then
 	rm -rf $BUILD_ROOT
+fi
+
+##### Minimum macOS ############################################################
+# The bundle can only run where its newest dylib runs (Homebrew builds for the
+# host macOS, not -mmacosx-version-min). Declare it, so an older macOS refuses
+# with "requires a newer version" instead of dyld aborting at launch.
+# Must happen before signing (Info.plist is sealed).
+min_macos=$(find ${PRODUCT_PKG_DIR}/${APPROOT}/lib ${PRODUCT_PKG_DIR}/${APPROOT}/MacOS -type f -print0 \
+	| xargs -0 otool -l 2>/dev/null | awk '/^ *minos /{print $2}' | sort -t. -k1,1n -k2,2n | tail -n 1)
+if test -n "$min_macos"; then
+	echo "LSMinimumSystemVersion = $min_macos (newest bundled binary)"
+	plutil -replace LSMinimumSystemVersion -string "$min_macos" ${PRODUCT_PKG_DIR}/${APPROOT}/Info.plist || exit 1
+else
+	echo "WARNING: could not determine the minimum macOS of the bundled binaries"
 fi
 
 ##### App Signing ##############################################################
@@ -1024,8 +1048,11 @@ else
 	find ${PRODUCT_PKG_DIR}/${APPROOT}/lib -type f -print0 \
 		| xargs -0 file | grep Mach-O | grep -v '(for architecture' | cut -d: -f1 \
 		| while read -r f; do codesign --force --sign - "$f" || exit 1; done || exit 1
-	# everything in MacOS/ (incl. the session-util shell wrappers) must be signed
-	find ${PRODUCT_PKG_DIR}/${APPROOT}/MacOS -type f -exec codesign --force --sign - {} \; || exit 1
+	# everything in MacOS/ (incl. the session-util shell wrappers) must be signed,
+	# helpers first: codesign refuses the main executable while a sibling is unsigned
+	find ${PRODUCT_PKG_DIR}/${APPROOT}/MacOS -type f ! -name "${MAIN_EXECUTABLE}" -print0 \
+		| while IFS= read -r -d '' f; do codesign --force --sign - "$f" || exit 1; done || exit 1
+	codesign --force --sign - ${PRODUCT_PKG_DIR}/${APPROOT}/MacOS/${MAIN_EXECUTABLE} || exit 1
 	codesign --force --sign - ${PRODUCT_PKG_DIR}/${APPDIR} || exit 1
 fi
 

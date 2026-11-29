@@ -18,10 +18,24 @@ local function finish ()
 	-- luasession exits non-zero when the script raises; it also closes the session
 	if failed > 0 then error ("smoke test failed", 0) end
 end
+local function wall () return ARDOUR.LuaAPI.monotonic_time () / 1e6 end -- seconds
 local function wait_until (pred, seconds)
 	local t = 0
 	while not pred () and t < seconds do sleep (0.05); t = t + 0.05 end
 	return pred ()
+end
+
+-- 0. optional features compiled in (fork requirement: JACK backend, WebSockets surface)
+local have_jack = false
+for b in AudioEngine:available_backends ():iter () do
+	if b.name == "JACK" then have_jack = true end
+end
+-- weak-linked: only listed when a JACK library is installed. SMOKE_EXPECT_JACK=0
+-- for runs without one (no-Homebrew sandbox); bundle presence is checked in CI
+if os.getenv ("SMOKE_EXPECT_JACK") == "0" then
+	print (string.format ("[%s] INFO JACK backend available: %s (not required here)", ts (), tostring (have_jack)))
+else
+	check ("feature: JACK backend available", have_jack)
 end
 
 -- 1. engine
@@ -38,6 +52,12 @@ check ("engine: sample rate", be:sample_rate () == SR, be:sample_rate ())
 Session = create_session (DIR .. "/session", "smoke", SR) -- dir must not exist yet
 if not check ("session: create", Session ~= nil) then finish () end
 
+local have_ws = false
+for p in ARDOUR.ControlProtocolManager.manager ():control_protocol_infos ():iter () do
+	if p.name:find ("WebSockets") then have_ws = true end
+end
+check ("feature: WebSockets surface available", have_ws)
+
 -- 3. track
 local tl = Session:new_audio_track (1, 2, ARDOUR.RouteGroup (), 1, "rec", ARDOUR.PresentationInfo.max_order, ARDOUR.TrackMode.Normal, true, false)
 local track = nil
@@ -51,7 +71,11 @@ check ("record: track armed", wait_until (function () return track:rec_enable_co
 Session:maybe_enable_record (false)
 Session:request_roll (ARDOUR.TransportRequestSource.TRS_UI)
 check ("record: actively recording", wait_until (function () return Session:actively_recording () end, 5))
-sleep (2)
+-- wait for 2 s of *samples*, not wall time: on CI VMs the Dummy backend runs
+-- several times slower than realtime (seen: 1/6). Log the ratio for tracing.
+local w0 = wall ()
+check ("record: 2 s of samples captured", wait_until (function () return Session:transport_sample () >= 2 * SR end, 60), Session:transport_sample ())
+print (string.format ("[%s] INFO dummy realtime ratio %.2f", ts (), Session:transport_sample () / SR / (wall () - w0)))
 Session:request_stop (false, false, ARDOUR.TransportRequestSource.TRS_UI)
 check ("record: transport stopped", wait_until (function () return not Session:transport_rolling () end, 5))
 sleep (0.5) -- let the butler finish writing the capture
@@ -71,9 +95,7 @@ Session:request_locate (0, false, ARDOUR.LocateTransportDisposition.MustStop, AR
 wait_until (function () return Session:transport_sample () == 0 end, 5)
 Session:request_roll (ARDOUR.TransportRequestSource.TRS_UI)
 check ("playback: transport rolls", wait_until (function () return Session:transport_rolling () end, 5))
-sleep (0.5)
-local pos = Session:transport_sample ()
-check ("playback: playhead advances", pos > 0.2 * SR, pos)
+check ("playback: playhead advances", wait_until (function () return Session:transport_sample () > 0.2 * SR end, 30), Session:transport_sample ())
 Session:request_stop (false, false, ARDOUR.TransportRequestSource.TRS_UI)
 wait_until (function () return not Session:transport_rolling () end, 5)
 

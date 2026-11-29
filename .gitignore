@@ -157,3 +157,4 @@ waf3-*
 /output/
 /graphify-out/
 /build-logs/
+/build-deps/
